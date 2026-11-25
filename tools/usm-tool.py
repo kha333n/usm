@@ -177,7 +177,9 @@ def report(arg="24"):
     avail_min, low_ram_s = None, 0.0
     peak = {"vram_swap_used_mb": 0, "disk_swap_used_mb": 0, "zswap_mb": 0, "zswapped_mb": 0, "gpu_others_mb": 0}
     tot = {"mem_some_ms": 0, "mem_full_ms": 0, "sess_mem_full_ms": 0, "apps_mem_some_ms": 0, "pswpin": 0,
-           "pswpout": 0, "majflt": 0, "oom_kill": 0}
+           "pswpout": 0, "majflt": 0, "oom_kill": 0, "kern_swap_wr_err": 0, "kern_swap_rd_err": 0,
+           "kern_near_oom": 0, "kern_alloc_fail": 0}
+    refused, refused_prev, batch_max, slow_secs = 0, None, 0.0, 0
     lag_n = {200: 0, 1000: 0, 5000: 0}
     lag_max, logger_late = 0, 0
     vram_lat, disk_lat = [], []
@@ -202,6 +204,13 @@ def report(arg="24"):
                 peak[k] = max(peak[k], v)
         for k in tot:
             tot[k] += num(r, k) or 0
+        ref = num(r, "tier_refused")
+        if ref is not None:                       # counts from 0 for each daemon run
+            refused += ref - refused_prev if refused_prev is not None and ref >= refused_prev else 0
+            refused_prev = ref
+        mb = num(r, "tier_max_batch_ms") or 0
+        batch_max = max(batch_max, mb)
+        slow_secs += mb >= 1000
         lag = num(r, "shell_lag_ms")
         if lag is not None:
             lag_max = max(lag_max, lag)
@@ -248,6 +257,15 @@ def report(arg="24"):
         print(f"  the logger itself ran >= 1 s late {logger_late} times (system stalled)")
     if tot["oom_kill"]:
         print(f"  OOM KILLS: {tot['oom_kill']:.0f}")
+    if refused or batch_max >= 100:
+        print(f"  VRAM tier full: {refused:.0f} writes refused (Linux kept those pages in RAM)"
+              + (f"; swap requests waited up to {batch_max / 1000:.1f} s" if batch_max else "")
+              + (f" ({slow_secs} times a second or more)" if slow_secs else ""))
+    kern = [f"{tot[k]:.0f} {label}" for k, label in (
+        ("kern_swap_rd_err", "swap READ errors (data lost!)"), ("kern_swap_wr_err", "swap write errors"),
+        ("kern_near_oom", "times at out-of-memory"), ("kern_alloc_fail", "allocation failures")) if tot[k]]
+    if kern:
+        print("  kernel: " + ", ".join(kern))
     if peak["gpu_others_mb"]:
         print(f"  other programs used up to {peak['gpu_others_mb']:.0f} MiB of GPU memory")
     ev = events(t0, t1)
@@ -288,6 +306,22 @@ def report(arg="24"):
     if peak_app:
         print("\n  biggest (RAM + swap, peak): " + ", ".join(
             f"{k} {gib(v)} GiB" for k, (v, kind) in sorted(peak_app.items(), key=lambda x: -x[1][0])[:8]))
+    peak_proc, usm_cpu = {}, {}
+    for t, r in rows("procs", t0, t1):
+        k = f"{r.get('comm', '?')} ({r.get('app', '?')})"
+        v = (num(r, "rss_mb") or 0) + (num(r, "swap_mb") or 0)
+        if r.get("kind") == "usm":
+            c = num(r, "cpu_pct")
+            if c is not None:
+                usm_cpu.setdefault(r.get("comm", "?"), []).append(c)
+        elif v > peak_proc.get(k, 0):
+            peak_proc[k] = v
+    if peak_proc:
+        print("  biggest processes (RAM + swap, peak): " + ", ".join(
+            f"{k} {gib(v)} GiB" for k, v in sorted(peak_proc.items(), key=lambda x: -x[1])[:8]))
+    if usm_cpu:
+        print("  USM's own CPU use (% of one core, average / peak): " + ", ".join(
+            f"{k} {sum(v) / len(v):.1f} / {max(v):.1f}" for k, v in sorted(usm_cpu.items())))
     mk = marks(t0, t1)
     if mk:
         print(f"\n  your marks ({len(mk)}):")

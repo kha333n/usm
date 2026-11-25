@@ -159,7 +159,13 @@ SETTINGS = [
     S("GUARD_EXCLUDE", EXCLUDE, name_list, "guard",
       "Never paused: apps whose name contains one of these (comma list, lower case; see the names in "
       "`usm status` or `usm report`). Default: terminals, code editors, calls, games, screen recording, remote "
-      "desktop, virtual machines."),
+      "desktop, virtual machines. A program started in one of their terminal tabs can still be paused on its own "
+      "(GUARD_TERMINAL_PROGRAMS)."),
+    S("GUARD_TERMINAL_PROGRAMS", "on", choice("on", "off"), "guard",
+      "on = when a program started in a terminal tab (in an app of GUARD_EXCLUDE: a terminal, an editor) is the one "
+      "taking the memory, pause just that program (with what it started), as briefly as an app; the terminal, its "
+      "shells and its other tabs keep running. Never the program reading the keyboard in a tab typed into within the "
+      "last minute, or one whose window is in front. off = never pause anything in those apps."),
     S("GUARD_MIN_APP_MB", "256", integer(0, 1 << 20), "guard",
       "Apps using less RAM than this (MiB) are never paused - it would free too little."),
     S("GUARD_PROTECT_MB", "1024", integer(0, 1 << 16), "guard",

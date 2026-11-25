@@ -39,10 +39,15 @@ The pages are appended to the queue's open 1 MiB segment in pinned RAM, and a fu
 A map in RAM (8 bytes per page) says where each page lives.
 
 When pages are rewritten, or swap no longer needs them, they leave dead space. The kernel tells the daemon about
-those pages through discard. A mover thread compacts mostly-dead segments in the background.
+those pages through discard. A mover thread compacts mostly-dead segments (a third or more dead) in the background.
+Once the VRAM is nearly full, it also takes segments that are only a little dead (1/16 or more): pages freed at
+random leave a little dead space in every segment.
 
 With `COMPRESS=3` the device is 3× the VRAM. If the VRAM fills up anyway (data that doesn't compress well), the
-**standby swap** takes over (below).
+**standby swap** takes over (below). A write that still finds no room (a page already in the tier, rewritten or
+written back by zswap) waits at most 10 ms for the compactor and is then refused: Linux keeps that page in RAM and
+logs a swap write error. While one write waits, the rest of its batch waits too, reads included; so after a wait that
+found nothing, writes are refused at once until room comes back.
 
 ### The standby swap (`STANDBY_MB`)
 
@@ -122,17 +127,40 @@ GNOME launches it; the scopes of one launch, such as Chrome's two, count as one 
 swap traffic alone don't count.
 
 **When it does nothing:**
-- The disk is the bottleneck: average read latency ≥ 100 ms. Pausing apps doesn't help a stalled SSD.
+- The disk is the bottleneck: average read latency ≥ 100 ms. Pausing apps that only read their memory back doesn't
+  help a stalled SSD. Pausing the one filling memory does (its pages are what's being written), so that one is
+  still paused.
 - It doesn't know which app is in front, because the GNOME extension isn't active. Then it only logs what it would
   have done (`would-freeze`).
 
-**What it pauses:** the busiest eligible app, measured by page faults and memory growth. It never pauses:
+**What it pauses:** the eligible app taking the most memory: the one whose memory (in RAM and in swap) grew most in
+the last 10 s. If none is growing, the one reading the most memory back from swap. (An app whose memory is being
+pushed out to swap isn't growing: it's a victim, and pausing it would only push it out further.) It never pauses:
 - the app in front, or an app in front within the last 5 minutes (`GUARD_RECENT_S`);
 - apps playing or recording sound (PipeWire);
-- apps in `GUARD_EXCLUDE` (terminals, editors, calls, games, VMs…);
+- apps in `GUARD_EXCLUDE` (terminals, editors, calls, games, VMs…) as a whole;
 - apps under 256 MiB, or idle apps.
 
-At most 2 apps are paused at once.
+**Programs in terminal tabs** (`GUARD_TERMINAL_PROGRAMS`, on by default). A terminal runs many unrelated programs
+(builds, tests, AI agents, browsers they start), so pausing it whole would be wrong. But one of them can be the one
+taking the memory. So inside the apps of `GUARD_EXCLUDE`, the guard looks at each terminal tab (where a terminal
+begins in the process tree) and follows the growth down: the smallest program, with what it started, that does at
+least 80% of the tab's growth (or of its reads from swap). That program competes with the apps above and can be
+paused on its own:
+- its processes move into a child cgroup of the app's scope (`usm-paused-PID`) that is frozen. The terminal, its
+  shells and its other tabs keep running. Unlike `kill -STOP`, no shell sees a stopped job, and the program keeps
+  the keyboard;
+- never paused: the program reading a tab's keyboard (its foreground job) if that tab had input since it started,
+  within the last minute, or has unread typed input. A program it started in a session of its own (a build, tests,
+  a browser) can still pause. Also never: a program with a window in front (or in front in the last 5 minutes), or
+  playing sound;
+- **typing into the tab** of a paused program that reads it lets it run at once;
+- same limits as for apps (20 s, settled, cooldown per tab). Programs left paused after a crash are let go when the
+  guard stops or starts.
+
+Only programs started in a terminal (they have one) are looked at; an editor's own helpers aren't.
+
+At most 2 apps or programs are paused at once.
 
 **How long:**
 - A pause ends once memory has been calm for 2 s, and at the latest after `GUARD_PAUSE_MAX_S` (20 s).
@@ -153,10 +181,17 @@ run `/usr/local/lib/usm/usm-helper`, which has four fixed actions, through pkexe
 ## The logger
 
 `tools/usm-logger.py` uses ~0.3% of a core. Files in `/var/log/usm`:
-- `samples-DAY.csv` every second: RAM, PSI for everything / apps / the desktop shell, paging, zswap, swap per tier,
-  device and disk latency, tier state, GPU, the app in front, desktop lag, the guard;
+- `samples-DAY.csv` every second: RAM, PSI for everything / apps / the desktop shell, paging, zswap (and how often
+  its pool was full), swap per tier (the standby swap apart), device and disk latency, the tier's state (what it
+  holds, its slowest batch of requests, writes refused), GPU, the app in front, desktop lag, the guard, and kernel
+  messages that matter, counted: swap read and write errors, Linux at out-of-memory, failed allocations;
 - `apps-DAY.csv` every 10 s: per-app memory, swap and disk I/O;
-- `events-DAY.log`: stall episodes, sleep and wake, swap and tier changes, OOM kills.
+- `procs-DAY.csv` every 10 s: the 10 biggest processes, any that grew 256 MiB or more, and USM's own with their CPU
+  use; this names the program inside an app (a terminal runs many) that took the memory;
+- `events-DAY.log`: stall episodes (with the processes that grew most), desktop freezes of 2 s or more, sleep and
+  wake (suspend or hibernation; what the tier moved where before it), swap and tier changes, the tier refusing
+  writes, kernel errors, OOM kills, zswap settings;
+- `logger-crash.log`: the Python traceback, if the logger ever crashed or hung.
 
 Finished days are gzipped. Logs are kept for 30 days, at most 300 MiB (`LOG_*` settings). It only reads (procfs,
 sysfs, cgroups, NVML) and writes from a background thread at idle I/O priority, so a busy disk never stalls the

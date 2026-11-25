@@ -74,7 +74,9 @@ The **Quick Settings toggle** does the same with one click.
 It **freezes the app for a few seconds** (cgroup freezer), like a very short `kill -STOP`. The app just sees a gap.
 
 - It never pauses the app you're using, or one you used in the last 5 minutes.
-- It never pauses apps playing sound, terminals, editors, calls, games or VMs.
+- It never pauses apps playing sound, terminals, editors, calls, games or VMs as a whole. A program running in a
+  terminal tab can be paused on its own when it is the one taking the memory; the terminal and its other tabs keep
+  running, and typing into its tab lets it run at once (`GUARD_TERMINAL_PROGRAMS=off` to switch this off).
 - A pause lasts at most 20 s, and **switching to a paused app resumes it at once**.
 
 ### Suspend and hibernate?

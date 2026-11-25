@@ -70,10 +70,13 @@ class DailyLog:
                         if f:
                             f.close()
                         day, p = d, self.path(d)
-                        if self.header and os.path.exists(p) and os.path.getsize(p) > 0:
+                        base, n = p[:-len(self.ext) - 1], 1
+                        while self.header and os.path.exists(p) and os.path.getsize(p) > 0:
                             with open(p) as fh:
-                                if fh.readline().rstrip("\n") != self.header:   # columns changed: new file
-                                    p = p[:-len(self.ext) - 1] + f"-v2.{self.ext}"
+                                if fh.readline().rstrip("\n") == self.header:
+                                    break
+                            n += 1                                   # columns changed: the next version's file
+                            p = f"{base}-v{n}.{self.ext}"
                         new = not os.path.exists(p) or os.path.getsize(p) == 0
                         f = open(p, "a")
                         if new and self.header:

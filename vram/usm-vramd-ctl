@@ -68,6 +68,13 @@ spilled() {
 }
 in_swap() { [ -n "$1" ] && grep -q "^$1 " /proc/swaps; }
 used_mib() { awk -v d="$1" '$1 == d {print int($4 / 1024)}' /proc/swaps; }
+avail_mib() { awk '/^MemAvailable:/ {print int($2 / 1024)}' /proc/meminfo; }
+disk_swap_mib() { awk 'NR > 1 && $1 !~ /^\/dev\/ublkb/ {s += $4} END {print int(s / 1024)}' /proc/swaps; }
+# A line in the logger's events log (usm report, usm app): what happened around sleep, which the journal
+# (often trimmed early) may not keep. LOG_DIR as in /etc/usm/usm.conf.
+EVENTS_DIR=$(sed -n 's/^LOG_DIR=//p' /etc/usm/usm.conf 2> /dev/null | tail -1 | tr -d '"' || true)
+EVENTS_DIR=${EVENTS_DIR:-/var/log/usm}
+event() { [ -d "$EVENTS_DIR" ] && echo "$(date '+%F %T') $*" >> "$EVENTS_DIR/events-$(date +%F).log" 2> /dev/null || true; }
 
 # The standby swap (see usm-vramd.c, "the standby swap"): ordinary swap files. The program switches them
 # on above its own device while the VRAM is nearly full or data is in the spill file, so the kernel writes
@@ -351,12 +358,17 @@ sleep)   # before suspend/hibernate: fully off; exit 1 = cannot (the sleep is th
   # Back on after waking - unless the user had switched it off already (spilled, draining).
   if ! spilled; then cp $ARGS $SLEEP_ARGS 2>/dev/null || echo "4096 0 4 0 $SPILL_DIR auto" > $SLEEP_ARGS; fi
   if in_swap "$dev"; then
-    echo "going to sleep: moving $(used_mib "$dev") MiB out of the VRAM tier"
+    mb=$(used_mib "$dev"); t0=$(date +%s.%N); av0=$(avail_mib); ds0=$(disk_swap_mib); how="into RAM"
+    echo "going to sleep: moving $mb MiB out of the VRAM tier"
     "$HERE/usm-vram-move.py" "$dev" || {
       # Not enough room in RAM: the kernel pushes other pages to the disk swap meanwhile.
       echo "RAM is tight - plain swapoff (pages go to the disk swap)"
-      swapoff "$dev" || { echo "cannot empty the VRAM tier - not going to sleep" >&2; rm -f $SLEEP_ARGS; exit 1; }
+      how="RAM was tight: plain swapoff, Linux pushed pages to the disk swap"
+      swapoff "$dev" || { echo "cannot empty the VRAM tier - not going to sleep" >&2; rm -f $SLEEP_ARGS
+                          event "VRAM tier: could not be emptied before sleep - sleep refused"; exit 1; }
     }
+    event "VRAM tier emptied before sleep: $mb MiB in $(awk -v a="$t0" -v b="$(date +%s.%N)" 'BEGIN {printf "%.1f", b - a}') s" \
+          "($how); RAM available $av0 -> $(avail_mib) MiB, disk swap used $ds0 -> $(disk_swap_mib) MiB"
   fi
   IN_SLEEP=1 full_stop
   ;;
@@ -389,11 +401,15 @@ status)
     if [ -s $STATS ]; then   # what the program itself says (updated every 5 s)
       tr ' ' '\n' < $STATS | awk -F= '{v[$1] = $2} END {
         if (v["compress"] + 0 > 0)
-          printf "  compressed: %d pages stored (%d all-zero, %d raw, the rest at %d%%): %d MiB of data", v["pages"], v["zero"], v["raw"], v["comp_pct"], v["live_mb"]
+          if ("stored" in v)
+            printf "  compressed: %d MiB of pages held in %d MiB of data (written so far: %d pages; %d all-zero, %d too random to compress, the rest to %d%%)", v["stored"] * 4 / 1024, v["live_mb"], v["pages"], v["zero"], v["raw"], v["comp_pct"]
+          else
+            printf "  compressed: %d pages written so far (%d all-zero, %d raw, the rest at %d%%): %d MiB of data now", v["pages"], v["zero"], v["raw"], v["comp_pct"], v["live_mb"]
         else
           printf "  not compressed"
         printf "; segments in VRAM %d MiB, on disk %d MiB; %d reads, %d writes, %d errors", v["in_vram_mb"], v["on_disk_mb"], v["reads"], v["writes"], v["errors"]
         if (v["refused"] + 0 > 0) printf "; %d writes refused (no room)", v["refused"]
+        if (v["slow_batches"] + 0 > 0) printf "; %d times swap requests waited 0.1 s or more", v["slow_batches"]
         printf "\n"
         if (v["given_back_mb"] + 0 > 0 && v["switched_off"] == "0")
           printf "  VRAM given back to other programs: %d of %d MiB (any data from it waits in the spill file until they are done)\n", v["given_back_mb"], v["vram_mb"]

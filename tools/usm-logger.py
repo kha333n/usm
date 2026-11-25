@@ -4,12 +4,18 @@
 Only reads (procfs, sysfs, cgroups, NVML); changes nothing. Files in LOG_DIR (default /var/log/usm),
 one per day, gzipped after the day, kept LOG_KEEP_DAYS (30) / LOG_MAX_MB (1024) in total:
   samples-DAY.csv  every LOG_INTERVAL (1) s: RAM, stalls (PSI), paging, swap per tier, disk and VRAM-device
-                   latency, VRAM tier state, GPU, focused app, desktop (GNOME Shell) lag, guard state
+                   latency, VRAM tier state, GPU, focused app, desktop (GNOME Shell) lag, guard state, zswap,
+                   kernel messages that matter (swap I/O errors, near out of memory)
   apps-DAY.csv     every 10 s: memory, swap, faults and stalls of each app and of big services
-  events-DAY.log   things worth reading: stall episodes, sleep/wake, swap changes, OOM kills, own stalls
+  procs-DAY.csv    every 10 s: the biggest processes, those that grew fast, and USM's own (with their CPU use)
+  events-DAY.log   things worth reading: stall episodes, desktop freezes, sleep/wake, swap changes, the VRAM
+                   tier refusing writes, kernel errors, OOM kills, own stalls
+  logger-crash.log what the logger was doing if it ever crashed or hung (Python traceback)
 Summaries: usm report.
 """
 import ctypes
+import errno
+import faulthandler
 import glob
 import json
 import os
@@ -28,9 +34,14 @@ APPS_EVERY = 10.0
 GPU_EVERY = 15.0
 STATS = "/run/usm-vramd.stats"
 GUARD_STATE = "/run/usm-guard.state"
+RUNNING = os.environ.get("USM_LOGGER_RUNNING", "/run/usm-logger.running")   # there at start: the last run died
+ZSWAP_DBG = "/sys/kernel/debug/zswap"
+ZSWAP_PAR = "/sys/module/zswap/parameters"
 PG = os.sysconf("SC_PAGE_SIZE")
+HZ = os.sysconf("SC_CLK_TCK")
 
 libc = ctypes.CDLL(None, use_errno=True)
+CRASH_LOG = None                        # kept open for faulthandler
 
 
 def read(path, default=""):
@@ -156,6 +167,11 @@ class NVML:
             self.lib = None
         self.open = False
 
+    def close(self):
+        if self.open:
+            self.lib.nvmlShutdown()
+            self.open = False
+
     def sample(self, keep_open=False):
         """(used_mb, util_pct, watts, {pid: used_mb}) or None. keep_open: stay initialised (cheap next time;
         only while the GPU is held awake anyway, i.e. the VRAM tier is on)."""
@@ -211,6 +227,86 @@ def cg_stat(path):
     return out
 
 
+class Kmsg:
+    """The kernel's new log lines (/dev/kmsg, root): per sample, counts of what matters and the notable lines."""
+    COUNT = (("kern_swap_wr_err", "Write-error on swap-device"), ("kern_swap_rd_err", "Read-error on swap-device"),
+             ("kern_near_oom", "Purging GPU memory"),       # i915 says this each time Linux is at out-of-memory
+             ("kern_alloc_fail", "page allocation failure"))
+    NOTE = ("Read-error on swap-device", "invoked oom-killer", "Out of memory: Killed", "blocked for more than",
+            "NVRM: Xid", "NVRM: GPU", "soft lockup", "page allocation failure", "PM: suspend entry",
+            "PM: suspend exit", "PM: hibernation: hibernation entry", "PM: hibernation: hibernation exit",
+            "PM: hibernation: Allocated", "PM: Image", "I/O error, dev nvme", "EXT4-fs error", "BTRFS error")
+
+    def __init__(self):
+        try:
+            self.fd = os.open("/dev/kmsg", os.O_RDONLY | os.O_NONBLOCK)
+            os.lseek(self.fd, 0, os.SEEK_END)      # only what comes from now on
+        except OSError:
+            self.fd = None
+
+    def read(self):
+        counts = {k: 0 for k, _ in self.COUNT}
+        notes = []
+        for _ in range(20000 if self.fd is not None else 0):
+            try:
+                rec = os.read(self.fd, 8192)
+            except BlockingIOError:
+                break
+            except OSError as e:
+                if e.errno == errno.EPIPE:          # overwritten before we got to them: go on with the oldest left
+                    continue
+                break
+            if not rec:
+                break
+            msg = rec.decode(errors="replace").split(";", 1)[-1].split("\n", 1)[0].strip()
+            for k, pat in self.COUNT:
+                if pat in msg:
+                    counts[k] += 1
+            if any(p in msg for p in self.NOTE):
+                notes.append(msg)
+        return counts, notes
+
+
+def zswap_dbg():
+    """zswap's own counters (debugfs, root): times its pool was full, pages it turned away."""
+    out = {}
+    for k in ("pool_limit_hit", "reject_reclaim_fail", "reject_alloc_fail", "reject_compress_fail",
+              "reject_compress_poor", "reject_kmemcache_fail"):
+        v = read(f"{ZSWAP_DBG}/{k}").strip()
+        if v.isdigit():
+            out[k] = int(v)
+    return out
+
+
+def zswap_params():
+    return " ".join(f"{k}={read(f'{ZSWAP_PAR}/{k}').strip()}"
+                    for k in ("enabled", "compressor", "max_pool_percent", "shrinker_enabled")
+                    if os.path.exists(f"{ZSWAP_PAR}/{k}"))
+
+
+def proc_stat(pid):
+    """(cpu ticks, major faults) of a process, or None."""
+    f = read(f"/proc/{pid}/stat")
+    try:
+        rest = f[f.rindex(")") + 2:].split()
+        return int(rest[11]) + int(rest[12]), int(rest[9])
+    except (ValueError, IndexError):
+        return None
+
+
+def proc_cgroup(pid):
+    """The last part of a process's cgroup: its app scope or service (a program the guard paused on its own sits in
+    a child cgroup usm-paused-PID of its app's scope: that counts as the scope)."""
+    parts = read(f"/proc/{pid}/cgroup").strip().split("/")
+    return parts[-2] if len(parts) > 1 and parts[-1].startswith("usm-paused-") else parts[-1]
+
+
+def proc_app(pid):
+    """The app (scope) or service a process belongs to."""
+    cg = proc_cgroup(pid)
+    return app_name(cg) if cg.startswith("app-") else cg
+
+
 SAMPLE_COLS = (
     "t,lag_ms,avail_mb,free_mb,anon_mb,file_mb,shmem_mb,dirty_mb,writeback_mb,slab_mb,swapcached_mb,"
     "zswap_mb,zswapped_mb,swap_used_mb,vram_swap_used_mb,disk_swap_used_mb,"
@@ -222,8 +318,15 @@ SAMPLE_COLS = (
     "disk_rlat_us,disk_wlat_us,cpu_pct,iowait_pct,running,blocked,load1,"
     "tier,tier_in_vram_mb,tier_on_disk_mb,tier_live_mb,tier_comp_pct,tier_refused,tier_errors,"
     "gpu_rt,gpu_used_mb,gpu_util,gpu_w,gpu_others_mb,gpu_top,"
-    "focus_app,idle_s,shell_lag_ms,desk_age_s,guard,frozen,frozen_mb,ac,bat")
+    "focus_app,idle_s,shell_lag_ms,desk_age_s,guard,frozen,frozen_mb,ac,bat,"
+    "vram_rmbps,vram_wmbps,standby_used_mb,tier_stored_mb,tier_max_batch_ms,tier_slow_batches,tier_gc_mb,"
+    "tier_standby,tier_given_back_mb,tier_gpu_free_mb,zswap_limit_hits,zswap_rejects,"
+    "kern_swap_wr_err,kern_swap_rd_err,kern_near_oom,kern_alloc_fail")
 APPS_COLS = "t,name,cgroup,kind,mem_mb,anon_mb,file_mb,swap_mb,zswap_mb,majflt,some_ms,full_ms,frozen,focused,read_mb,write_mb"
+PROCS_COLS = "t,pid,comm,app,kind,rss_mb,swap_mb,cpu_pct,majflt"
+PROCS_TOP = 10              # the biggest processes (RAM + swap) every APPS_EVERY
+PROCS_GROW_MB = 256         # ... and any that grew this much since the last look
+USM_PROCS = ("usm-vramd", "usm-guard.py", "usm-logger.py", "usm-app.py")
 
 
 class Episode:
@@ -236,6 +339,8 @@ class Episode:
         self.swpin = self.swpout = self.majflt = 0
         self.avail_min = 1 << 30
         self.focus, self.frozen = set(), 0
+        self.batch_max, self.refused0, self.refused, self.near_oom = 0, None, 0, 0
+        self.growers = {}
 
     def add(self, t, r):
         self.n += 1
@@ -251,6 +356,12 @@ class Episode:
         if r["focus_app"]:
             self.focus.add(r["focus_app"])
         self.frozen = max(self.frozen, r["frozen"] or 0)
+        self.batch_max = max(self.batch_max, num(r["tier_max_batch_ms"]))
+        refused = num(r["tier_refused"])
+        if self.refused0 is None:
+            self.refused0 = refused
+        self.refused = max(0, refused - self.refused0)
+        self.near_oom += r["kern_near_oom"]
 
     def text(self, t):
         mb = lambda pages: pages * PG >> 20
@@ -259,7 +370,19 @@ class Episode:
                 f"{self.peak_full:.0f}% of a second); desktop shell stalled {self.sess_full / 1000:.1f} s, longest "
                 f"desktop lag {self.lag_max} ms; swap-in {mb(self.swpin)} MiB, swap-out {mb(self.swpout)} MiB, "
                 f"{self.majflt} major faults; RAM available min {self.avail_min} MiB; in front: "
-                f"{','.join(sorted(self.focus)) or '?'}; guard paused up to {self.frozen} app(s)")
+                f"{','.join(sorted(self.focus)) or '?'}; guard paused up to {self.frozen} app(s)"
+                + (f"; VRAM tier: slowest batch {self.batch_max:.0f} ms, {self.refused:.0f} writes refused"
+                   if self.batch_max >= 100 or self.refused else "")
+                + (f"; Linux at out-of-memory {self.near_oom} times" if self.near_oom else "")
+                + (f"; grew most: {', '.join(f'{k} +{v} MiB' for k, v in sorted(self.growers.items(), key=lambda x: -x[1])[:3])}"
+                   if self.growers else ""))
+
+
+def num(v):
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return 0.0
 
 
 class Logger:
@@ -267,6 +390,17 @@ class Logger:
         self.samples = DailyLog(LOG_DIR, "samples", "csv", SAMPLE_COLS, KEEP_DAYS, MAX_MB)
         self.apps = DailyLog(LOG_DIR, "apps", "csv", APPS_COLS, KEEP_DAYS, MAX_MB)
         self.events = DailyLog(LOG_DIR, "events", "log", None, KEEP_DAYS, MAX_MB)
+        self.procs = DailyLog(LOG_DIR, "procs", "csv", PROCS_COLS, KEEP_DAYS, MAX_MB)
+        self.kmsg = Kmsg()
+        self.proc_prev = {}                 # pid -> RAM + swap (KiB) at the last look
+        self.cpu_prev = {}                  # pid -> (cpu ticks, major faults, time)
+        self.zswap_par = None
+        self.slept = 0
+        self.sleep_kind = ""
+        self.kern_notes = []                # (time, text): rate limit
+        self.refused_t, self.refused_told, self.wrerr = 0, None, 0
+        self.freeze_t = None
+        self.slow_t = 0
         self.nvml = NVML()
         self.gpu = gpu_pci()
         self.prev = {}
@@ -292,9 +426,15 @@ class Logger:
 
     # --- one sample --------------------------------------------------------------------
     def sample(self, t, dt, lag_ms):
+        kc, notes = self.kmsg.read()
+        self.kernel_notes(t, notes)
+        if self.slept:                              # first sample after a sleep: what kind it was is in notes
+            self.event(f"woke up after {self.slept:.0f} s asleep{f' ({self.sleep_kind})' if self.sleep_kind else ''}")
+            self.slept, self.sleep_kind = 0, ""
         mi = meminfo()
         vs = vmstat()
         r = {"t": f"{t:.3f}", "lag_ms": lag_ms, "dt": dt}
+        r.update(kc)
         r["avail_mb"], r["free_mb"] = mi["MemAvailable"], mi["MemFree"]
         r["anon_mb"] = mi.get("AnonPages", 0)
         r["file_mb"] = mi.get("Active(file)", 0) + mi.get("Inactive(file)", 0)
@@ -304,15 +444,18 @@ class Logger:
         r["swap_used_mb"] = mi["SwapTotal"] - mi["SwapFree"]
         sw = swaps()
         vdev, ddev, best = None, None, None
-        vram_used = disk_used = 0
+        vram_used = disk_used = standby_used = 0
         for name, kind, size, used, prio in sw:
             if name.startswith("/dev/ublkb"):
                 vdev, vram_used = os.path.basename(name), vram_used + used
             else:
                 disk_used += used
-                if best is None or prio > best:
+                if os.path.basename(name).startswith("standby-"):
+                    standby_used += used
+                elif best is None or prio > best:          # the standby swap is not the disk swap the user set up
                     best, ddev = prio, disk_of(name, kind)
         r["vram_swap_used_mb"], r["disk_swap_used_mb"] = vram_used, disk_used
+        r["standby_used_mb"] = standby_used
         for key, path in (("mem", "/proc/pressure/memory"), ("io", "/proc/pressure/io"), ("cpu", "/proc/pressure/cpu")):
             some, full, s10, f10 = psi(path)
             r[f"{key}_some_ms"] = self.delta(f"psi_{key}_some", some) // 1000
@@ -336,6 +479,10 @@ class Logger:
                          ("allocstall", "allocstall"), ("zswpin", "zswpin"), ("zswpout", "zswpout"),
                          ("zswpwb", "zswpwb"), ("oom_kill", "oom_kill")):
             r[col] = self.delta(f"vm_{key}", vs.get(key, 0))
+        zd = zswap_dbg()
+        r["zswap_limit_hits"] = self.delta("zs_limit", zd["pool_limit_hit"]) if "pool_limit_hit" in zd else ""
+        rej = [v for k, v in zd.items() if k.startswith("reject_")]
+        r["zswap_rejects"] = self.delta("zs_reject", sum(rej)) if rej else ""
         for pre, dev in (("vram", vdev), ("disk", ddev)):
             b = blkstat(dev) if dev else None
             if b is None:
@@ -361,8 +508,12 @@ class Logger:
         r["tier"] = "off" if not vdev else ("on" if st.get("vram_held", "1") == "1" else "spilled")
         for col, key in (("tier_in_vram_mb", "in_vram_mb"), ("tier_on_disk_mb", "on_disk_mb"),
                          ("tier_live_mb", "live_mb"), ("tier_comp_pct", "comp_pct"),
-                         ("tier_refused", "refused"), ("tier_errors", "errors")):
+                         ("tier_refused", "refused"), ("tier_errors", "errors"),
+                         ("tier_max_batch_ms", "max_batch_ms"), ("tier_slow_batches", "slow_batches"),
+                         ("tier_gc_mb", "gc_mb"), ("tier_standby", "standby"),
+                         ("tier_given_back_mb", "given_back_mb"), ("tier_gpu_free_mb", "gpu_free_mb")):
             r[col] = st.get(key, "")
+        r["tier_stored_mb"] = int(st["stored"]) * 4096 >> 20 if st.get("stored", "").isdigit() else ""
         # GPU
         if t - self.gpu_t >= GPU_EVERY:
             self.gpu_t = t
@@ -400,13 +551,34 @@ class Logger:
         r["frozen_mb"] = gs.get("frozen_mb", 0) if fresh else 0
         r["ac"], r["bat"] = power()
         self.samples.write(",".join(str(r[c]) for c in SAMPLE_COLS.split(",")))
-        self.watch(t, r, sw, mi)
+        self.watch(t, r, sw, mi, dk)
         if t - self.apps_t >= APPS_EVERY:
             self.apps_sample(t, gs if fresh else {}, dk)
+            self.procs_sample(t)
             self.apps_t = t
+            zp = zswap_params()
+            if zp != self.zswap_par:
+                self.event(f"zswap: {zp}")
+                self.zswap_par = zp
 
     # --- events ------------------------------------------------------------------------
-    def watch(self, t, r, sw, mi):
+    def kernel_notes(self, t, notes):
+        """Kernel lines worth an event (at most 10 a minute; sleep and wake lines name the kind of sleep)."""
+        for msg in notes:
+            if "PM: hibernation: hibernation exit" in msg:
+                self.sleep_kind = "hibernated" + (f"; {self.sleep_kind}" if self.sleep_kind else "")
+            elif "PM: suspend exit" in msg:
+                self.sleep_kind = "suspended"
+            elif "PM: hibernation: Allocated" in msg and "kbytes" in msg:
+                self.sleep_kind = "image: " + msg.split("Allocated ", 1)[1]
+            if msg.startswith("PM:"):
+                continue                               # the woke-up event says it
+            self.kern_notes = [(x, m) for x, m in self.kern_notes[-100:] if t - x < 60]
+            if len(self.kern_notes) < 10 and msg not in (m for _, m in self.kern_notes):
+                self.event(f"kernel: {msg[:300]}")
+            self.kern_notes.append((t, msg))
+
+    def watch(self, t, r, sw, mi, dk):
         names = {s[0]: s for s in sw}
         if self.swaps_prev is not None:
             for n in names.keys() - self.swaps_prev.keys():
@@ -416,14 +588,33 @@ class Logger:
         self.swaps_prev = names
         if self.tier_prev is not None and r["tier"] != self.tier_prev:
             self.event(f"VRAM tier: {self.tier_prev} -> {r['tier']}")
+            if r["tier"] != "on":
+                self.nvml.close()       # the GPU may sleep or reset next (suspend, hibernation): no handle left open
         self.tier_prev = r["tier"]
         if r["oom_kill"]:
             self.event(f"OOM killer killed {r['oom_kill']} process(es) (details: journalctl -k -g oom)")
         if r["lag_ms"] >= 1000:
             self.event(f"the logger itself ran {r['lag_ms'] / 1000:.1f} s late (system stalled)")
-        if r["tier_refused"] not in ("", "0") and r["tier_refused"] != self.prev.get("refused_seen"):
-            self.event(f"VRAM tier refused {r['tier_refused']} writes so far (full)")
-            self.prev["refused_seen"] = r["tier_refused"]
+        refused = num(r["tier_refused"])
+        self.wrerr += r["kern_swap_wr_err"]
+        if self.refused_told is None or refused < self.refused_told:
+            self.refused_told = refused                # a new daemon counts from 0
+        if refused > self.refused_told and t - self.refused_t >= 60:   # at most once a minute
+            self.event(f"VRAM tier full: refused {refused - self.refused_told:.0f} writes in the last "
+                       f"{min(t - self.refused_t, 3600):.0f} s ({refused:.0f} so far; Linux keeps those pages in RAM;"
+                       f" kernel swap write errors meanwhile: {self.wrerr}); VRAM {r['tier_in_vram_mb']} MiB, live "
+                       f"{r['tier_live_mb']} MiB")
+            self.refused_told, self.refused_t, self.wrerr = refused, t, 0
+        if num(r["tier_max_batch_ms"]) >= 1000 and t - self.slow_t >= 60:
+            self.event(f"VRAM tier: some swap requests waited {num(r['tier_max_batch_ms']) / 1000:.1f} s "
+                       f"(slow batch; writes refused so far: {r['tier_refused']})")
+            self.slow_t = t
+        lag = num(r["shell_lag_ms"])
+        if lag >= 2000 and dk.get("t") != self.freeze_t:   # each report of the extension once
+            self.freeze_t = dk.get("t")
+            self.event(f"desktop froze for {lag / 1000:.1f} s (GNOME Shell did not run); in front: "
+                       f"{r['focus_app'] or '?'}; RAM available {r['avail_mb']} MiB; waiting for memory "
+                       f"{r['mem_some_ms']} ms, for I/O {r['io_some_ms']} ms in the last second")
         dt = r["dt"]
         bad = (r["mem_full_ms"] >= 100 * dt or r["mem_some_ms"] >= 500 * dt or r["sess_mem_full_ms"] >= 100 * dt
                or (r["shell_lag_ms"] or 0) >= 500)
@@ -445,7 +636,7 @@ class Logger:
         frozen = set(gs.get("frozen", []))
         focus = ""
         if dk.get("focus_pid", "").isdigit():
-            focus = os.path.basename(read(f"/proc/{dk['focus_pid']}/cgroup").strip().rpartition("/")[2])
+            focus = proc_cgroup(dk["focus_pid"])
         rows = []
         targets = []
         for sub, kind, min_mb in (("app.slice", "app", 16), ("session.slice", "session", 32), ("background.slice", "background", 32)):
@@ -491,9 +682,74 @@ class Logger:
         for row in rows:
             self.apps.write(row)
 
+    def procs_sample(self, t):
+        """The biggest processes, those that grew by PROCS_GROW_MB since the last look, and USM's own: which
+        program inside an app (a terminal runs many) took the memory, and what USM itself costs."""
+        size, names = {}, {}
+        for pid in os.listdir("/proc"):
+            if not pid.isdigit():
+                continue
+            rss = swp = 0
+            name = ""
+            for line in read(f"/proc/{pid}/status").splitlines():
+                if line.startswith("Name:"):
+                    name = line[5:].strip()
+                elif line.startswith("VmRSS:"):
+                    rss = int(line.split()[1])
+                elif line.startswith("VmSwap:"):
+                    swp = int(line.split()[1])
+                    break
+            if rss + swp:
+                size[int(pid)] = (rss + swp, rss, swp)
+                names[int(pid)] = name
+        rows = {}
+        for pid in sorted(size, key=lambda p: -size[p][0])[:PROCS_TOP]:
+            rows[pid] = "top"
+        grew = []
+        for pid, (tot, _, _) in size.items():
+            old = self.proc_prev.get(pid)
+            if old is not None and tot - old >= PROCS_GROW_MB << 10:
+                grew.append((tot - old, pid))
+        for d, pid in sorted(grew, reverse=True)[:5]:
+            rows[pid] = "grow"
+            if self.episode:
+                k = f"{names[pid]} ({proc_app(pid)})"
+                self.episode.growers[k] = self.episode.growers.get(k, 0) + (d >> 10)
+        for pid, name in names.items():
+            if name == "usm-vramd" or (name.startswith("python") and
+                                       any(u in read(f"/proc/{pid}/cmdline") for u in USM_PROCS[1:])):
+                rows[pid] = "usm"
+        self.proc_prev = {pid: v[0] for pid, v in size.items()}
+        now = time.monotonic()
+        keep = {}
+        for pid, kind in rows.items():
+            st = proc_stat(pid)
+            if st is None:
+                continue
+            prev = self.cpu_prev.get(pid)
+            cpu = majflt = ""
+            if prev and now > prev[2]:
+                cpu = round(100 * (st[0] - prev[0]) / HZ / (now - prev[2]), 1)
+                majflt = st[1] - prev[1]
+            keep[pid] = (st[0], st[1], now)
+            name = names[pid]
+            if kind == "usm" and name.startswith("python"):
+                name = next(u for u in USM_PROCS[1:] if u in read(f"/proc/{pid}/cmdline"))[:-3]
+            tot, rss, swp = size[pid]
+            self.procs.write(f"{t:.0f},{pid},{name.replace(',', ';')},{proc_app(pid).replace(',', ';')},{kind},"
+                             f"{rss >> 10},{swp >> 10},{cpu},{majflt}")
+        self.cpu_prev = keep
+
     # --- main loop ---------------------------------------------------------------------
     def run(self):
         sd_notify("READY=1")
+        if os.path.exists(RUNNING):
+            self.event("logger: the last run ended without stopping (crashed or killed); a traceback, if any, is in "
+                       f"{LOG_DIR}/logger-crash.log")
+        try:
+            open(RUNNING, "w").close()
+        except OSError:
+            pass
         self.event(f"logger start (every {INTERVAL:g} s, {LOG_DIR}, keep {KEEP_DAYS} days / {MAX_MB} MiB)")
         mono, boot = time.monotonic(), time.clock_gettime(time.CLOCK_BOOTTIME)
         nxt = mono
@@ -506,11 +762,16 @@ class Logger:
             now_m, now_b = time.monotonic(), time.clock_gettime(time.CLOCK_BOOTTIME)
             slept = (now_b - boot) - (now_m - mono)       # time in suspend/hibernate (monotonic stops there)
             if slept > 2:
-                self.event(f"woke up after {slept:.0f} s asleep")
+                self.slept = slept                         # logged with the next sample (and what kind of sleep)
                 self.prev.clear()                          # counters from before the sleep: no deltas
                 self.cg_prev.clear()
+                self.cpu_prev.clear()
                 self.episode = None
                 nxt = now_m
+                if self.nvml.open:                         # a handle from before the sleep may point at a reset GPU:
+                    self.event(f"woke up after {slept:.0f} s asleep; logger restarting (GPU handle from before)")
+                    self.close_logs()
+                    os.execv(sys.executable, [sys.executable] + sys.argv)   # a fresh start, nothing stale
             mono, boot = now_m, now_b
             lag = max(0, round((now_m - nxt) * 1000))
             if lag > 5000:
@@ -525,11 +786,25 @@ class Logger:
                     self.prev["err_t"] = time.monotonic()
             sd_notify("WATCHDOG=1")
         self.event("logger stop")
-        for log in (self.samples, self.apps, self.events):
+        self.close_logs()
+
+    def close_logs(self):
+        for log in (self.samples, self.apps, self.procs, self.events):
             log.close()
+        try:
+            os.unlink(RUNNING)
+        except OSError:
+            pass
 
 
 def main():
+    global CRASH_LOG
+    try:   # a crash or a hang (the watchdog's SIGABRT) leaves the Python traceback here
+        os.makedirs(LOG_DIR, mode=0o755, exist_ok=True)
+        CRASH_LOG = open(os.path.join(LOG_DIR, "logger-crash.log"), "a")
+        faulthandler.enable(CRASH_LOG)
+    except OSError:
+        faulthandler.enable()
     libc.mlockall(7)                  # MCL_CURRENT | MCL_FUTURE | MCL_ONFAULT: never swapped out
     try:
         with open("/proc/self/oom_score_adj", "w") as f:

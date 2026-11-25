@@ -3,7 +3,8 @@
 HERE=$(cd "$(dirname "$0")" && pwd)
 case "$1" in
 start)
-  exec /usr/bin/python3 "$HERE/usm-guard.py" --desktop --mode "${GUARD_MODE:-full}" --exclude "${GUARD_EXCLUDE:-}" \
+  jobs=; [ "${GUARD_TERMINAL_PROGRAMS:-on}" = off ] && jobs=--no-terminal-programs
+  exec /usr/bin/python3 "$HERE/usm-guard.py" --desktop --mode "${GUARD_MODE:-full}" --exclude "${GUARD_EXCLUDE:-}" $jobs \
     --min-app-mb "${GUARD_MIN_APP_MB:-256}" --protect-desktop "${GUARD_PROTECT_MB:-1024}M" \
     --high-ticks "${GUARD_HIGH_TICKS:-0}" --trigger "${GUARD_TRIGGER:-0}" --pause-max "${GUARD_PAUSE_MAX_S:-20}" \
     --cooldown "${GUARD_COOLDOWN_S:-120}" --recent "${GUARD_RECENT_S:-300}" --swap-dir "${SPILL_DIR:-/var/lib/usm-swap}" \
@@ -14,6 +15,16 @@ thaw)   # after the guard stopped - also after a crash: no app may stay paused
   done
   for f in /sys/fs/cgroup/user.slice/user-*.slice/user@*.service/app.slice/*/memory.zswap.max; do
     [ "$(cat "$f" 2>/dev/null)" = 0 ] && echo max > "$f"
+  done
+  # A program paused on its own in a terminal tab: in a child cgroup of its app's scope - back into the scope.
+  for c in /sys/fs/cgroup/user.slice/user-*.slice/user@*.service/app.slice/*/usm-paused-*; do
+    [ -d "$c" ] || continue
+    echo 0 > "$c/cgroup.freeze" 2> /dev/null
+    for _ in 1 2 3 4 5; do
+      for p in $(cat "$c/cgroup.procs" 2> /dev/null); do echo "$p" > "$(dirname "$c")/cgroup.procs" 2> /dev/null; done
+      rmdir "$c" 2> /dev/null && break
+      sleep 0.05
+    done
   done
   exit 0 ;;
 esac

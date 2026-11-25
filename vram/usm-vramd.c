@@ -224,6 +224,8 @@ struct queue {
     unsigned long reads, writes, batches, errors, file_reads, file_writes;
     unsigned long long bytes_r, bytes_w;
     double busy_us;
+    double batch_max_us;                  // longest batch since the last stats line (write_stats resets it)
+    unsigned long slow_batches;           // batches that took SLOW_BATCH_MS or more: every request in them waited
     long minflt, majflt;                  // page faults of this thread while serving (should be 0)
     unsigned pending;                     // VRAM copies queued since the last dev_sync()
     unsigned long fake_ns, fake_fixed_ns; // test mode: copy time owed for the current batch
@@ -278,6 +280,7 @@ static inline CUdeviceptr vptr(unsigned long long off) { return slab_ptr[off / S
 // standby swap"). Without it, writes that would go to the spill file are refused instead.
 static int sb_room_ok;
 static unsigned long long st_full;   // writes refused (VRAM full, or the disk not safe to use now)
+#define SLOW_BATCH_MS 100            // a batch this slow held up every request in it (counted, logged)
 static size_t sb_on_free, sb_off_free;   // compressed mode: free VRAM segments at which the standby goes on / may go off
 static void want_standby(void);
 
@@ -414,6 +417,13 @@ static pthread_mutex_t seg_mx = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t seg_cv = PTHREAD_COND_INITIALIZER;   // the compactor freed segments
 static struct queue *all_queues;
 static unsigned long long st_zero, st_raw, st_comp, st_comp_bytes, st_discard, st_gc_runs, st_gc_bytes;
+static unsigned long long st_present;   // pages the device holds now (written and not discarded since)
+// No room in VRAM: a write may wait a moment for the compactor - but while it waits, every request in its
+// batch waits too (reads included: apps and the desktop stall). So it waits at most ROOM_WAIT_MS, and once a
+// wait came up empty, no write waits again until a segment has been freed (free_gen moved on).
+#define ROOM_WAIT_MS 10
+static unsigned long free_gen;          // bumped whenever a segment goes back on a free stack
+static unsigned long full_gen = ~0ul;   // free_gen when a wait for room last found nothing
 static void want_gc(void);
 
 static inline uint64_t ent(size_t seg, unsigned off, unsigned len) {
@@ -437,6 +447,7 @@ static void seg_push_free(size_t s) {
     __atomic_store_n(&chunk_written[s], 0, __ATOMIC_RELAXED);   // nothing in it for a spill to copy
     pthread_mutex_lock(&seg_mx);
     seg_put(s);
+    __atomic_add_fetch(&free_gen, 1, __ATOMIC_RELAXED);
     pthread_cond_broadcast(&seg_cv);
     pthread_mutex_unlock(&seg_mx);
 }
@@ -454,6 +465,7 @@ static void seg_repartition(void) {
     free_n = ffree_n = 0;
     for (size_t i = 0; i < n; i++)
         seg_put(seg_tmp[i]);
+    __atomic_add_fetch(&free_gen, 1, __ATOMIC_RELAXED);   // free VRAM segments may have come back
     pthread_cond_broadcast(&seg_cv);
     pthread_mutex_unlock(&seg_mx);
 }
@@ -540,13 +552,14 @@ static int next_segment(struct queue *q) {
         pthread_mutex_unlock(&q->olock);
         seg_try_free(s);   // everything in it may have been rewritten already
     }
+    unsigned long gen = __atomic_load_n(&free_gen, __ATOMIC_RELAXED);
     long s = seg_alloc(q->id + 1, SEG_RESERVE);
-    if (s < 0) {
+    if (s < 0 && gen != __atomic_load_n(&full_gen, __ATOMIC_RELAXED)) {   // see ROOM_WAIT_MS
         dev_sync(q);
         pthread_rwlock_unlock(&move_lock);
         struct timespec until;
         clock_gettime(CLOCK_REALTIME, &until);
-        until.tv_nsec += 200 * 1000000L;
+        until.tv_nsec += ROOM_WAIT_MS * 1000000L;
         if (until.tv_nsec >= 1000000000L) {
             until.tv_sec++;
             until.tv_nsec -= 1000000000L;
@@ -557,10 +570,12 @@ static int next_segment(struct queue *q) {
         pthread_mutex_unlock(&seg_mx);
         pthread_rwlock_rdlock(&move_lock);
         s = seg_alloc(q->id + 1, SEG_RESERVE);
-        if (s < 0) {
-            __atomic_add_fetch(&st_full, 1, __ATOMIC_RELAXED);
-            return -1;   // VRAM full of live data: the kernel keeps this page in RAM
-        }
+        if (s < 0)
+            __atomic_store_n(&full_gen, gen, __ATOMIC_RELAXED);   // nothing freed meanwhile: do not wait again
+    }
+    if (s < 0) {
+        __atomic_add_fetch(&st_full, 1, __ATOMIC_RELAXED);
+        return -1;   // VRAM full of live data: the kernel keeps this page in RAM
     }
     q->oseg = s;
     q->ofill = 0;
@@ -591,7 +606,10 @@ static int cz_write_page(struct queue *q, size_t page, const char *src) {
         __atomic_add_fetch(&seg_live[q->oseg], len, __ATOMIC_ACQ_REL);
         q->ofill += room;
     }
-    seg_unref(__atomic_exchange_n(&pmap[page], e, __ATOMIC_ACQ_REL));
+    uint64_t old = __atomic_exchange_n(&pmap[page], e, __ATOMIC_ACQ_REL);
+    if (!old)
+        __atomic_add_fetch(&st_present, 1, __ATOMIC_RELAXED);
+    seg_unref(old);
     return 0;
 }
 
@@ -642,8 +660,10 @@ static int cz_io(struct queue *q, int write, unsigned long long off, char *buf, 
 static void cz_discard(unsigned long long off, unsigned long long len) {
     for (size_t page = off / PG; len >= PG; page++, len -= PG) {
         uint64_t e = __atomic_exchange_n(&pmap[page], 0, __ATOMIC_ACQ_REL);
-        if (e)
+        if (e) {
             __atomic_add_fetch(&st_discard, 1, __ATOMIC_RELAXED);
+            __atomic_sub_fetch(&st_present, 1, __ATOMIC_RELAXED);
+        }
         seg_unref(e);
     }
 }
@@ -810,7 +830,12 @@ static void *serve_queue(void *arg) {
                 queue_io_cmd(q, UBLK_U_IO_COMMIT_AND_FETCH_REQ, tags[i], res);
             }
             q->batches++;
-            q->busy_us += now_us() - t0;
+            double took = now_us() - t0;
+            q->busy_us += took;
+            if (took > q->batch_max_us)
+                q->batch_max_us = took;
+            if (took >= SLOW_BATCH_MS * 1000.0)
+                q->slow_batches++;
         }
     }
     io_uring_submit(&q->ring);
@@ -945,9 +970,13 @@ static int gc_pass(void) {
     struct gc_dest *d = &gdst;
     size_t victims[GC_VICTIMS];
     int nv = 0, stuck = 0;
+    // Normally only mostly-dead segments are worth copying. Once the VRAM is nearly full (the standby swap
+    // takes new pages then), any dead space counts: writes to pages already here still need room, and a
+    // write refused keeps its page in RAM.
+    uint32_t limit = free_count(1) < sb_on_free ? CHUNK - CHUNK / 16 : CHUNK * 2 / 3;
     while (nv < GC_VICTIMS && !stuck) {
         long v = -1;
-        uint32_t best = CHUNK * 2 / 3;   // more live than this: copying costs more than it frees
+        uint32_t best = limit;   // more live than this: copying costs more than it frees
         for (size_t c = 0; c < nr_chunks; c++)
             if (__atomic_load_n(&seg_open[c], __ATOMIC_ACQUIRE) == S_CLOSED &&
                 __atomic_load_n(&seg_live[c], __ATOMIC_ACQUIRE) < best) {
@@ -999,7 +1028,10 @@ static void gc(void) {
     __atomic_store_n(&gc_wanted, 0, __ATOMIC_RELAXED);
     if (!cz_ratio)
         return;
-    for (int round = 0; round < 64 && free_count(0) < gc_high; round++)
+    // At most ~100 ms per call: the mover also watches the GPU (giving VRAM back) and runs spills. If more is
+    // needed, the next segment taken asks for the compactor again.
+    double until = now_us() + 100000;
+    for (int round = 0; round < 64 && free_count(0) < gc_high && now_us() < until; round++)
         if (!gc_pass())
             break;
 }
@@ -1935,12 +1967,21 @@ static void *mover_main(void *arg) {
 
 // key=value line for usm-vramd-ctl status (main thread only; numbers read without locks, approximate).
 static void write_stats(int fd, struct queue *queues) {
-    unsigned long long reads = 0, writes = 0, errors = 0, live = 0;
+    unsigned long long reads = 0, writes = 0, errors = 0, live = 0, slow = 0;
+    double batch_max = 0;
     for (int i = 0; i < nr_queues; i++) {
         reads += queues[i].reads;
         writes += queues[i].writes;
         errors += queues[i].errors;
+        slow += queues[i].slow_batches;
+        if (queues[i].batch_max_us > batch_max)
+            batch_max = queues[i].batch_max_us;
+        queues[i].batch_max_us = 0;   // the longest since the last line (a race with the queue: approximate)
     }
+    static unsigned long long slow_told;
+    if (slow > slow_told && batch_max >= 1e6)   // requests (apps' page faults) waited a whole second or more
+        fprintf(stderr, "slow: a batch of requests took %.1f s (writes refused so far: %llu)\n", batch_max / 1e6, st_full);
+    slow_told = slow;
     size_t in_vram = 0, on_disk = 0;   // MiB of segments / chunks in use, by place
     for (size_t c = 0; c < nr_chunks; c++) {
         int used = cz_ratio ? __atomic_load_n(&seg_open[c], __ATOMIC_RELAXED) != S_FREE : written(c);
@@ -1957,17 +1998,19 @@ static void write_stats(int fd, struct queue *queues) {
     long long held = __atomic_load_n(&held_b, __ATOMIC_RELAXED), gfree = __atomic_load_n(&gpu_free_now, __ATOMIC_RELAXED);
     long long gothers = __atomic_load_n(&gpu_others_now, __ATOMIC_RELAXED);
     gothers = gfree < 0 || gpu_others0 < 0 ? -1 : gothers > gpu_others0 ? (gothers - gpu_others0) >> 20 : 0;
-    char buf[768];
+    char buf[1024];
     int n = snprintf(buf, sizeof buf,
                      "device_mb=%zu vram_mb=%zu vram_held=%d compress=%.2f in_vram_mb=%zu on_disk_mb=%zu live_mb=%llu"
                      " pages=%llu zero=%llu raw=%llu comp=%llu comp_pct=%.0f refused=%llu reads=%llu writes=%llu"
                      " errors=%llu standby=%s standby_files=%d standby_room=%d switched_off=%d given_back_mb=%lld"
-                     " gpu_keep_mb=%lld gpu_free_mb=%lld gpu_others_mb=%lld\n",
+                     " gpu_keep_mb=%lld gpu_free_mb=%lld gpu_others_mb=%lld stored=%llu max_batch_ms=%.0f slow_batches=%llu"
+                     " gc_runs=%llu gc_mb=%llu\n",
                      dev_bytes >> 20, vram_bytes >> 20, held > 0, cz_ratio, in_vram * (CHUNK >> 20),
                      on_disk * (CHUNK >> 20), live >> 20, pages, st_zero, st_raw, st_comp,
                      st_comp ? 100.0 * st_comp_bytes / (st_comp * (double)PG) : 0.0, st_full, reads, writes, errors,
                      sb_names[__atomic_load_n(&sb_state, __ATOMIC_RELAXED)], sb_n, __atomic_load_n(&sb_room_ok, __ATOMIC_RELAXED),
-                     user_off, ((long long)vram_bytes - held) >> 20, gpu_keep >> 20, gfree < 0 ? -1 : gfree >> 20, gothers);
+                     user_off, ((long long)vram_bytes - held) >> 20, gpu_keep >> 20, gfree < 0 ? -1 : gfree >> 20, gothers,
+                     __atomic_load_n(&st_present, __ATOMIC_RELAXED), batch_max / 1000, slow, st_gc_runs, st_gc_bytes >> 20);
     if (n > 0 && pwrite(fd, buf, (size_t)n, 0) == n && ftruncate(fd, n))
         n = 0;
 }
@@ -2465,10 +2508,10 @@ out:
         }
         unsigned long long stored = st_zero + st_raw + st_comp;
         printf("compressed: %llu pages written (%llu all-zero, %llu kept raw, %llu compressed to %.0f%% on average);"
-               " now %llu MiB live in %zu of %zu MiB of segments; %llu pages discarded; compactor: %llu rounds,"
-               " %llu MiB moved\n",
+               " now %llu pages held, %llu MiB live in %zu of %zu MiB of segments; %llu pages discarded; compactor:"
+               " %llu rounds, %llu MiB moved\n",
                stored, st_zero, st_raw, st_comp, st_comp ? 100.0 * st_comp_bytes / (st_comp * (double)PG) : 0.0,
-               live >> 20, used * (CHUNK >> 20), nr_chunks * (CHUNK >> 20), st_discard, st_gc_runs,
+               st_present, live >> 20, used * (CHUNK >> 20), nr_chunks * (CHUNK >> 20), st_discard, st_gc_runs,
                st_gc_bytes >> 20);
     }
     if (st_full)

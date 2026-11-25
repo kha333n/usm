@@ -89,6 +89,16 @@ def log_files(name, t0, t1):
     return [p for _, p in sorted(out)]
 
 
+def today_file(name, ext="csv", log_dir=LOG_DIR):
+    """Today's file of a log; the newest one if the logger changed its columns during the day (NAME-DAY-vN)."""
+    day = time.strftime("%Y-%m-%d")
+    cands = glob.glob(os.path.join(log_dir, f"{name}-{day}.{ext}")) + glob.glob(os.path.join(log_dir, f"{name}-{day}-v*.{ext}"))
+    try:
+        return max(cands, key=os.path.getmtime)
+    except (ValueError, OSError):
+        return os.path.join(log_dir, f"{name}-{day}.{ext}")
+
+
 def open_text(p):
     return io.TextIOWrapper(gzip.open(p), errors="replace") if p.endswith(".gz") else open(p, errors="replace")
 
@@ -234,7 +244,7 @@ class Sampler:
     def prefill(self, log_dir):
         """The logger's samples of the last span seconds (today's file), so the charts are full at once.
         Its VRAM and disk columns go to the devices the dash finds now. Returns the number of records."""
-        path = os.path.join(log_dir, f"samples-{time.strftime('%Y-%m-%d')}.csv")
+        path = today_file("samples", "csv", log_dir)
         try:
             with open(path, "rb") as f:
                 head = f.readline()

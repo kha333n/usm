@@ -27,9 +27,16 @@ switch to it), idle apps (pausing them relieves nothing), apps playing or record
 --exclude (terminals, IDEs: their programs often serve the app in front), small apps, desktop services. Not
 when the disk is the bottleneck (pausing does not fix a busy SSD). If the desktop lags while an app is
 paused but memory is calm, everything runs again at once. Without the extension it only logs "would-freeze".
+Programs in terminal tabs: an excluded app itself is never paused, but one program started in one of its terminal
+tabs can be, on its own, when it is the one taking the memory (the smallest part of the tab's program tree that
+does most of its growth). The terminal, its shells and its other tabs keep running. Never: the program reading the
+keyboard in a tab typed into within the last minute, or one with a window in front.
 """
 import argparse
+import array
+import collections
 import ctypes
+import fcntl
 import glob
 import json
 import os
@@ -37,6 +44,7 @@ import re
 import signal
 import subprocess
 import sys
+import termios
 import threading
 import time
 
@@ -78,13 +86,24 @@ RECENT = 300.0          # apps that were in front this recently are never paused
 MAX_PAUSED = 2          # at most this many apps paused at once
 ACTIVE_FAULTS = 50      # a background app counts as "busy" (worth pausing) with this many major faults/s ...
 ACTIVE_GROWTH = 20 << 20  # ... or this much memory growth per second
+GROWTH_WINDOW = 10.0    # growth = memory taken over this many seconds: a program that ran RAM full spends most of its
+                        # time stuck in reclaim, so it grows in bursts (0.5 s averages miss it)
 LAG_BRAKE_MS = 1000     # desktop lag this long while apps are paused but memory is calm: let them all run
 BRAKE_COOLDOWN = 1800.0 # ... and do not pause those apps again for this long
 DISK_BUSY_MS = 100.0    # the disk takes longer than this per read: it is the bottleneck, pausing will not help
+# Programs in terminal tabs (2026-11-25: a program inside the terminal grew to 19 GiB, and all the guard could pause
+# was another app, which it only pushed out further). The terminal stays excluded as a whole; one program in it is
+# paused on its own.
+JOB_CG = "usm-paused-"  # child cgroup of an app's scope that holds a paused program (and what it started)
+TYPING_RECENT = 60.0    # a tab with input this recent: the program reading its keyboard (foreground job) keeps running
+DESCEND_SHARE = 0.8     # pause the smallest part of a tab's program tree that does this share of its growth / swap-ins
+SHELLS = {"bash", "zsh", "fish", "sh", "dash", "ksh", "mksh", "oksh", "yash", "tcsh", "csh", "nu", "xonsh", "elvish",
+          "pwsh"}
+HZ = os.sysconf("SC_CLK_TCK")
 
 libc = ctypes.CDLL(None, use_errno=True)
 libc.syscall.restype = ctypes.c_long
-SYS_PIDFD_OPEN, SYS_PROCESS_MADVISE, MADV_WILLNEED = 434, 440, 3
+SYS_PIDFD_OPEN, SYS_PROCESS_MADVISE, MADV_WILLNEED, MADV_PAGEOUT = 434, 440, 3, 21
 SYS_IOPRIO_SET, IOPRIO_WHO_PROCESS, IOPRIO_LOWEST_BE = 251, 1, (2 << 13) | 7
 ROOM_MARGIN = 64 << 20  # push out this much extra when making room
 FAULT_CHUNK = 256 << 20 # push out this much more while the running apps keep faulting
@@ -97,6 +116,17 @@ class IOVec(ctypes.Structure):
 def parse_size(s):
     units = {"K": 2**10, "M": 2**20, "G": 2**30}
     return int(float(s[:-1]) * units[s[-1].upper()]) if s[-1].upper() in units else int(s)
+
+
+def window_growth(hist, now, mem):
+    """Bytes/s taken over the last GROWTH_WINDOW (0 until there is a second of history); `hist` keeps the samples."""
+    if hist and now - hist[-1][0] > 2.0:
+        hist.clear()                  # not sampled for a while: start over
+    hist.append((now, mem))
+    while len(hist) > 2 and now - hist[1][0] >= GROWTH_WINDOW:
+        hist.popleft()
+    t0, m0 = hist[0]
+    return (mem - m0) / (now - t0) if now - t0 >= 1.0 else 0.0
 
 
 def read(path):
@@ -216,6 +246,7 @@ class App:
         self.pushed = False
         self.flt_prev = self.mem_prev = self.act_t = None
         self.flt_rate = self.growth = 0.0
+        self.hist = collections.deque()   # (time, footprint) over the last GROWTH_WINDOW
 
     @property
     def path(self):
@@ -287,21 +318,21 @@ class App:
             return 0
 
     def activity(self, now):
-        """Desktop: update this app's major-fault rate and memory growth (per second, smoothed)."""
-        flt = 0
+        """Desktop: update this app's major-fault rate and memory growth (per second, smoothed). Growth counts what
+        the app holds in RAM and in swap: an app whose memory is being pushed out to swap is not growing (it is
+        a victim, and pausing it only pushes it out further), the one taking that memory is."""
+        flt = zsw = 0
         for p in self.paths:
             for line in read_safe(f"{p}/memory.stat").splitlines():
                 if line.startswith("pgmajfault "):
                     flt += int(line.split()[1])
-                    break
-        mem = self.stat("memory.current")
+                elif line.startswith("zswap "):      # its compressed pages in RAM: counted in swap already
+                    zsw += int(line.split()[1])
+        mem = self.stat("memory.current") - zsw + self.stat("memory.swap.current")
         if self.act_t is not None and now > self.act_t:
-            dt = now - self.act_t
-            rate = max(0, flt - self.flt_prev) / dt
-            growth = (mem - self.mem_prev) / dt
-            self.flt_rate = 0.5 * self.flt_rate + 0.5 * rate
-            self.growth = 0.5 * self.growth + 0.5 * growth
+            self.flt_rate = 0.5 * self.flt_rate + 0.5 * max(0, flt - self.flt_prev) / (now - self.act_t)
         self.flt_prev, self.mem_prev, self.act_t = flt, mem, now
+        self.growth = window_growth(self.hist, now, mem)
 
     def footprint(self):
         """Memory the app needs to be fully resident: what is in RAM plus what is in swap."""
@@ -311,6 +342,16 @@ class App:
 def prefetch_pid(pid, budget):
     """Ask the kernel to start reading this process's swapped-out memory back in bulk
     (at most `budget` bytes of address space)."""
+    return madvise_pid(pid, budget, MADV_WILLNEED)
+
+
+def pageout_pid(pid, budget):
+    """Push a (paused) process's own memory out to swap, at most `budget` bytes of address space."""
+    return madvise_pid(pid, budget, MADV_PAGEOUT)
+
+
+def madvise_pid(pid, budget, advice):
+    """process_madvise() over a process's private writable memory (heap, stack, anonymous maps)."""
     fd = libc.syscall(ctypes.c_long(SYS_PIDFD_OPEN), ctypes.c_long(pid), ctypes.c_long(0))
     if fd < 0:
         return 0
@@ -335,12 +376,187 @@ def prefetch_pid(pid, budget):
             arr = (IOVec * len(chunk))(*[IOVec(lo, n) for lo, n in chunk])
             r = libc.syscall(ctypes.c_long(SYS_PROCESS_MADVISE), ctypes.c_long(fd),
                              ctypes.cast(arr, ctypes.c_void_p), ctypes.c_long(len(chunk)),
-                             ctypes.c_long(MADV_WILLNEED), ctypes.c_long(0))
+                             ctypes.c_long(advice), ctypes.c_long(0))
             if r > 0:
                 total += r
+    except OSError:
+        pass                  # the process ended meanwhile
     finally:
         os.close(fd)
     return total
+
+
+def proc_stat(pid):
+    """(ppid, pgid, tty_nr, tpgid, majflt, starttime, comm) of a process, or None once it is gone."""
+    try:
+        s = read(f"/proc/{pid}/stat")
+        r = s[s.rindex(")") + 2:].split()
+        return int(r[1]), int(r[2]), int(r[4]), int(r[5]), int(r[9]), int(r[19]), s[s.index("(") + 1:s.rindex(")")]
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def proc_mem(pid, fields=("RssAnon:", "VmSwap:")):
+    """Bytes of a process's own memory (default: what it allocated, in RAM or swapped out); None once it is gone."""
+    total = 0
+    try:
+        with open(f"/proc/{pid}/status") as f:
+            for line in f:
+                if line.startswith(fields):
+                    total += int(line.split()[1]) << 10
+    except (OSError, ValueError, IndexError):
+        return None
+    return total
+
+
+def interactive_shell(pid, comm):
+    """A shell waiting for commands in a terminal (not one running a script or a -c command)."""
+    if comm not in SHELLS:
+        return False
+    try:
+        args = read(f"/proc/{pid}/cmdline").split("\0")[1:]
+    except OSError:
+        return False
+    return all(a.startswith("-") and a != "-c" for a in args if a)
+
+
+def tty_path(tty_nr):
+    """/dev path of a controlling terminal (a terminal tab's pseudo-terminal, or a console), or None."""
+    major, minor = (tty_nr >> 8) & 0xfff, (tty_nr & 0xff) | ((tty_nr >> 12) & 0xfff00)
+    path = f"/dev/pts/{minor}" if major == 136 else f"/dev/tty{minor}" if major == 4 else None
+    try:
+        return path if path and os.stat(path).st_rdev == os.makedev(major, minor) else None
+    except OSError:
+        return None
+
+
+def tty_input(path):
+    """(bytes typed into a terminal that no program has read yet, when a program there last read input). The
+    kernel keeps that time to 8 s steps; it also counts the terminal's answers to a program's queries as input."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOCTTY | os.O_NONBLOCK)
+    except OSError:
+        return 0, 0.0
+    try:
+        n = array.array("i", [0])
+        fcntl.ioctl(fd, termios.FIONREAD, n, True)
+        return n[0], os.fstat(fd).st_atime
+    except OSError:
+        return 0, 0.0
+    finally:
+        os.close(fd)
+
+
+class Job:
+    """A program in a terminal tab of an excluded app (a terminal, an editor), with what it started: paused on its
+    own while the terminal, its shells and its other tabs keep running. Its processes move into a child cgroup
+    of their app's scope, which is frozen (the cgroup freezer: unlike SIGSTOP, no shell sees a stopped job)."""
+
+    def __init__(self, app, root, tab, tty, members, name, foreground):
+        self.app, self.root, self.tab, self.tty = app, root, tab, tty   # tab: the process where the tab begins
+        self.members, self.name = dict(members), name    # pid -> its app scope cgroup
+        self.foreground = foreground       # it holds the tab's foreground job (the one reading the keyboard)
+        self.frozen = False
+        self.since = self.wall = 0.0
+        self.pause_reason = ""
+        self.pushed = False
+        self.reclaimer = None
+        self.cgs = {}             # app scope cgroup -> child cgroup holding the job's processes there
+        self.flt_rate = self.growth = 0.0
+        self.mem = 0
+
+    def child(self, scope):
+        c = self.cgs.get(scope)
+        if c is None:
+            c = f"{scope}/{JOB_CG}{self.root}"
+            os.makedirs(c, exist_ok=True)
+            self.cgs[scope] = c
+        return c
+
+    def pids(self):
+        if not self.cgs:
+            return list(self.members)
+        out = []
+        for c in self.cgs.values():
+            try:
+                out += [int(x) for x in read(f"{c}/cgroup.procs").split()]
+            except (OSError, ValueError):
+                pass
+        return out
+
+    def populated(self):
+        return any("populated 1" in read_safe(f"{c}/cgroup.events") for c in self.cgs.values())
+
+    def footprint(self):
+        return sum(proc_mem(p) or 0 for p in self.pids())
+
+    def freeze(self):
+        """Move the processes into frozen child cgroups. A process started by one of them is born where its parent
+        is; one started just before its parent moved stays behind in the scope: those follow, before and after
+        the freeze (moving into a frozen cgroup freezes it)."""
+        moved, todo = set(), dict(self.members)
+        for rnd in range(8):
+            for p, scope in todo.items():
+                try:
+                    write(f"{self.child(scope)}/cgroup.procs", p)
+                    moved.add(p)
+                except OSError:
+                    pass          # it ended meanwhile
+            todo = self.left_behind(moved)
+            if not todo or rnd == 3:
+                if not self.frozen:
+                    for c in self.cgs.values():
+                        write(f"{c}/cgroup.freeze", 1)
+                    self.frozen = True
+                    todo = self.left_behind(moved)
+                if not todo:
+                    break
+        return bool(moved)
+
+    def left_behind(self, moved):
+        todo = {}
+        for scope in self.cgs:
+            for x in read_safe(f"{scope}/cgroup.procs").split():
+                st = proc_stat(int(x))
+                if st and st[0] in moved:
+                    todo[int(x)] = scope
+        return todo
+
+    def thaw(self):
+        """Let it run again: thaw, move its processes back into their app's scope, remove the child cgroups. True
+        once they are all gone (one that a just-started process keeps busy is removed on a later try)."""
+        for c in self.cgs.values():
+            try:
+                write(f"{c}/cgroup.freeze", 0)
+            except OSError:
+                pass
+        self.frozen = False
+        for scope, c in list(self.cgs.items()):
+            if release(scope, c):
+                del self.cgs[scope]
+        return not self.cgs
+
+
+def release(scope, child):
+    """Thaw a paused program's child cgroup, move its processes back into the app's scope and remove it."""
+    try:
+        write(f"{child}/cgroup.freeze", 0)
+    except OSError:
+        pass
+    for _ in range(5):
+        for x in read_safe(f"{child}/cgroup.procs").split():
+            try:
+                write(f"{scope}/cgroup.procs", x)
+            except OSError:
+                pass
+        try:
+            os.rmdir(child)
+            return True
+        except FileNotFoundError:
+            return True
+        except OSError:
+            time.sleep(0.01)
+    return False
 
 
 class Guard:
@@ -374,6 +590,16 @@ class Guard:
             self.logf.write(header + "\n")
         self.apps = {}
         self.focus_key, self.focus_valid, self.focus_name = None, None, ""
+        self.focus_pid = 0
+        self.front_pids = {}     # pid -> when its window was last in front
+        # Programs in terminal tabs of excluded apps (desktop).
+        self.jobs_on = not getattr(args, "no_terminal_programs", False)
+        self.jobs = {}           # paused ones, by the pid they are named after
+        self.jobs_ending = []    # let run again, but a child cgroup is still to be removed
+        self.job_cooldown = {}   # tab -> no new pause in that tab before this
+        self.procs = {}          # per-process sample of the excluded apps, kept only while memory is tight
+        self.shells = {}         # (pid, start) -> is an interactive shell
+        self.boot = next((int(l.split()[1]) for l in read("/proc/stat").splitlines() if l.startswith("btime ")), 0)
         self.audio = (-1e9, set())
         self.quiet = {}          # rate limit for repeated log lines
         self.io_now = 0.0
@@ -499,7 +725,9 @@ class Guard:
         for a in self.apps.values():
             if a.frozen:
                 a.set_frozen(0)
-        self.apps = {}
+        for j in list(self.jobs.values()) + self.jobs_ending:
+            j.thaw()
+        self.apps, self.jobs, self.jobs_ending, self.procs = {}, {}, [], {}
         if not u:
             self.log("desktop", detail="no desktop user logged in - waiting")
             self.apps_root = None
@@ -533,6 +761,9 @@ class Guard:
                     write(f, "max")
             except OSError:
                 pass
+        for c in glob.glob(f"{root}/*/{JOB_CG}*"):     # programs left paused in a terminal tab
+            release(os.path.dirname(c), c)
+            self.log("thaw-leftover", f"{app_name(os.path.basename(os.path.dirname(c)))}: {os.path.basename(c)}")
         self.log("desktop", detail=f"user {self.uid}: apps in {root}; desktop kept in RAM up to "
                                    f"{self.protect_size >> 20}MB; never paused: {','.join(self.excludes) or '-'}")
 
@@ -550,6 +781,7 @@ class Guard:
             self.log("focus-info", detail="available (GNOME extension usm-desktop): pausing allowed" if valid
                      else "missing (GNOME extension usm-desktop not running): only logging what it would do")
         self.focus_valid, self.focus_key, self.focus_name = valid, key, d.get("focus_app", "")
+        self.focus_pid = int(pid) if valid and pid.isdigit() else 0
 
     def audio_pids(self):
         """PIDs with a running sound stream (playing or recording: music, calls) - not paused."""
@@ -580,17 +812,149 @@ class Guard:
         self.audio = (time.monotonic(), pids)
         return pids
 
+    def excluded(self, app):
+        names = " ".join(os.path.basename(p).lower() for p in app.paths)
+        return any(e in names for e in self.excludes)
+
     def eligible(self, app):
         """Desktop: None if the app may be paused now, else why not."""
         if getattr(app, "key", None) == self.focus_key:
             return "in-front"
-        names = " ".join(os.path.basename(p).lower() for p in app.paths)
-        for e in self.excludes:
-            if e in names:
-                return "excluded"
+        if self.excluded(app):
+            return "excluded"
         if app.stat("memory.current") < self.min_app:
             return "small"
         return None
+
+    # ---- programs in terminal tabs (desktop) ---------------------------------------
+    def sample_procs(self, now):
+        """While memory is tight: fault rate and memory growth of each process in the excluded apps (terminals,
+        editors), to find the program in a terminal tab that takes the memory."""
+        seen = {}
+        for app in self.apps.values():
+            if not self.excluded(app):
+                continue
+            for scope in app.paths:          # its own processes (paused programs are in child cgroups)
+                for x in read_safe(f"{scope}/cgroup.procs").split():
+                    pid = int(x)
+                    st, mem = proc_stat(pid), proc_mem(pid)
+                    if st is None or mem is None:
+                        continue
+                    ppid, pgid, tty, tpgid, flt, start, comm = st
+                    r = {"ppid": ppid, "pgid": pgid, "tty": tty, "tpgid": tpgid, "flt": flt, "start": start,
+                         "comm": comm, "mem": mem, "t": now, "app": app, "scope": scope, "flt_rate": 0.0,
+                         "hist": collections.deque()}
+                    old = self.procs.get(pid)
+                    if old and old["start"] == start and 0 < now - old["t"] <= 2.0:
+                        r["flt_rate"] = 0.5 * old["flt_rate"] + 0.5 * max(0, flt - old["flt"]) / (now - old["t"])
+                        r["hist"] = old["hist"]
+                    r["growth"] = window_growth(r["hist"], now, mem)
+                    seen[pid] = r
+        self.procs = seen
+
+    def is_shell(self, pid, r):
+        """An interactive shell in a tab (read from its command line once): it keeps running while what it
+        started is paused, so the tab stays usable."""
+        key = (pid, r["start"])
+        if key not in self.shells:
+            if len(self.shells) > 4096:
+                self.shells = {}
+            self.shells[key] = interactive_shell(pid, r["comm"])
+        return self.shells[key]
+
+    def job_candidates(self, now):
+        """Programs in terminal tabs of the excluded apps that may be paused on their own. Per tab, the smallest
+        part of its program tree (a program and what it started) that does most of the tab's memory growth, or
+        else of its swap-ins. Returns (candidates, notes on busy ones kept running)."""
+        procs = self.procs
+        if not self.jobs_on or not procs:
+            return [], []
+        kids = {}
+        for pid, r in procs.items():
+            kids.setdefault(r["ppid"], []).append(pid)
+        sub, order, stack = {}, [], [p for p, r in procs.items() if r["ppid"] not in procs]
+        while stack:
+            p = stack.pop()
+            order.append(p)
+            stack.extend(kids.get(p, []))
+        for p in reversed(order):        # sums over each process and everything below it
+            r = procs[p]
+            g, f, m = max(r["growth"], 0.0), r["flt_rate"], r["mem"]
+            for c in kids.get(p, []):
+                g, f, m = g + sub[c][0], f + sub[c][1], m + sub[c][2]
+            sub[p] = (g, f, m)
+
+        def tree(p):
+            out, todo = [], [p]
+            while todo:
+                q = todo.pop()
+                out.append(q)
+                todo.extend(kids.get(q, []))
+            return out
+
+        def busy(p):
+            g, f, m = sub[p]
+            return m >= self.min_app and (g >= ACTIVE_GROWTH or f >= ACTIVE_FAULTS)
+
+        def descend(p, k):
+            while True:
+                c = max(kids.get(p, []), key=lambda c: sub[c][k], default=None)
+                if c is None or sub[c][k] <= 0 or sub[c][k] < DESCEND_SHARE * sub[p][k]:
+                    return p
+                p = c
+
+        paused_tabs = {j.tab for j in self.jobs.values()}
+        cands, notes = [], []
+        for tab, r in procs.items():
+            parent = procs.get(r["ppid"])
+            if not r["tty"] or (parent and parent["tty"]) or tab in paused_tabs or not busy(tab):
+                continue           # not where a terminal tab begins, one of its programs is paused, or it is calm
+            k = 0 if sub[tab][0] >= ACTIVE_GROWTH else 1          # follow the growth, else the swap-ins
+            path, fg = tty_path(r["tty"]), r["tpgid"]
+            job, why = self.make_job(descend(tab, k), tab, path, fg, k, tree, sub, now)
+            if why == "typing":
+                # The program reading the keyboard is in use. The memory may go to work it started in a session
+                # of its own (a build, tests, a browser): that can pause while it keeps running.
+                side = [c for c in tree(job.root) if procs[c]["pgid"] != fg
+                        and procs.get(procs[c]["ppid"], {}).get("pgid") == fg]
+                c = max(side, key=lambda c: sub[c][k], default=None)
+                if c is not None and busy(c):
+                    job2, why2 = self.make_job(descend(c, k), tab, path, fg, k, tree, sub, now)
+                    if why2 is None:
+                        job, why = job2, None
+            if why:
+                notes.append(f"{job.name}:{why}")
+            else:
+                cands.append(job)
+        return cands, notes
+
+    def make_job(self, node, tab, path, fg, k, tree, sub, now):
+        """The program at `node` with what it started (interactive shells stay out), and why it may not be paused
+        now (None if it may)."""
+        procs = self.procs
+        members = {p: procs[p]["scope"] for p in tree(node)
+                   if not (procs[p]["comm"] in SHELLS and procs[p]["tty"] and self.is_shell(p, procs[p]))}
+        top = max(members or [node], key=lambda p: (max(procs[p]["growth"], 0.0) if k == 0 else procs[p]["flt_rate"], -p))
+        name = f"{procs[node]['app'].name}: {procs[top]['comm']} ({top})" + (f" +{len(members) - 1}" if len(members) > 1 else "")
+        job = Job(procs[node]["app"], node, tab, path, members, name, any(procs[p]["pgid"] == fg for p in members))
+        job.growth, job.flt_rate, job.mem = sub[node]
+        why = None
+        if not members:
+            why = "shell"
+        elif self.focus_pid in members:
+            why = "in-front"           # it has a window, and that is in front
+        elif any(now - self.front_pids.get(p, -1e9) < self.recent for p in members):
+            why = "used-recently"
+        elif now < self.job_cooldown.get(tab, -1e9):
+            why = "cooldown"
+        elif job.foreground and path:
+            # Typed into, or input read, since it started (the input before was its command line, read by the shell:
+            # a program that runs away right after it was typed in can still be paused).
+            waiting, typed = tty_input(path)
+            started = self.boot + min(procs[p]["start"] for p in members if procs[p]["pgid"] == fg) / HZ
+            if waiting or (time.time() - typed < TYPING_RECENT and typed >= started + 1):
+                why = "typing"
+        return job, why
 
     def pick(self, apps, order):
         """Desktop: the app to pause - the biggest (order=memory) or longest running (order=since) one that
@@ -629,6 +993,7 @@ class Guard:
 
     def write_state(self):
         frozen = [a for a in self.apps.values() if a.frozen]
+        jobs = list(self.jobs.values())
         if not self.apps_root:
             mode = "waiting"
         elif self.desktop and self.mode == "full" and not self.focus_valid:
@@ -638,8 +1003,9 @@ class Guard:
         st = {"t": round(time.time(), 1), "mode": mode, "user": self.uid, "focus": self.focus_name,
               "focus_valid": bool(self.focus_valid), "apps": len(self.apps),
               "frozen": [os.path.basename(p) for a in frozen for p in a.paths],
-              "frozen_apps": [a.name for a in frozen],
-              "frozen_mb": sum(a.footprint() for a in frozen) >> 20, "pressure": round(self.psi_now, 3)}
+              "frozen_apps": [a.name for a in frozen] + [j.name for j in jobs],
+              "frozen_mb": (sum(a.footprint() for a in frozen) + sum(j.mem for j in jobs)) >> 20,
+              "pressure": round(self.psi_now, 3)}
         try:
             with open(STATE_FILE + ".tmp", "w") as f:
                 json.dump(st, f)
@@ -672,7 +1038,7 @@ class Guard:
             self.push_out(app, mem)
 
     def reclaiming(self):
-        return any(a.reclaimer and a.reclaimer.is_alive() for a in self.apps.values())
+        return any(a.reclaimer and a.reclaimer.is_alive() for a in list(self.apps.values()) + list(self.jobs.values()))
 
     def push_out(self, app, amount, wait=False):
         """Push `amount` bytes of a frozen app's memory to swap, in the background."""
@@ -978,7 +1344,8 @@ class Guard:
         return None
 
     def pick_busy(self, now):
-        """Desktop: the busiest background app that may be paused (most faults, then growth)."""
+        """Desktop: what to pause: of the background apps and the programs in terminal tabs that may be paused, the
+        one taking the most memory (growing fastest), else the one swapping in the most."""
         notes, cands = [], []
         for a in self.apps.values():
             if a.frozen:
@@ -989,7 +1356,11 @@ class Guard:
                     notes.append(f"{a.name}:{why}")
             else:
                 cands.append(a)
-        cands.sort(key=lambda a: (a.flt_rate, a.growth), reverse=True)
+        jobs, job_notes = self.job_candidates(now)
+        cands += jobs
+        notes += job_notes
+        cands.sort(key=lambda a: (a.growth >= ACTIVE_GROWTH, a.growth if a.growth >= ACTIVE_GROWTH else a.flt_rate),
+                   reverse=True)
         audio = self.audio_pids() if cands else set()
         for a in cands:
             if audio and set(a.pids()) & audio:
@@ -999,12 +1370,66 @@ class Guard:
         return None, notes
 
     def pause(self, app, reason, now):
+        if isinstance(app, Job):
+            return self.pause_job(app, reason, now)
         app.set_frozen(1)
         app.frozen, app.since, app.pause_reason, app.pushed = True, now, reason, False
         self.log("freeze", app.name, f"{reason} mem={app.stat('memory.current') >> 20}MB faults/s={app.flt_rate:.0f} "
                                      f"growth={app.growth / 2**20:.0f}MB/s for at most {self.pause_max:.0f}s")
 
+    def pause_job(self, job, reason, now):
+        try:
+            ok = job.freeze()
+        except OSError as e:
+            self.log("error", job.name, f"could not pause: {e}")
+            ok = False
+        if not ok:
+            if not job.thaw():
+                self.jobs_ending.append(job)
+            return
+        job.since, job.wall, job.pause_reason, job.pushed = now, time.time(), reason, False
+        self.jobs[job.root] = job
+        n = len(job.members)
+        self.log("freeze", job.name, f"{reason} program in a terminal tab ({n} process{'es' if n != 1 else ''}"
+                                     f"{', reads the keyboard' if job.foreground else ''}) mem={job.mem >> 20}MB "
+                                     f"faults/s={job.flt_rate:.0f} growth={job.growth / 2**20:.0f}MB/s "
+                                     f"for at most {self.pause_max:.0f}s")
+
+    def resume_job(self, job, reason, now, cooldown=None, prefetch=False):
+        held = now - job.since
+        pids = job.pids()
+        swapped = sum(proc_mem(p, ("VmSwap:",)) or 0 for p in pids)
+        if not job.thaw():
+            self.jobs_ending.append(job)
+        self.jobs.pop(job.root, None)
+        self.job_cooldown[job.tab] = now + (self.cooldown if cooldown is None else cooldown)
+        self.log("thaw", job.name, f"{reason} paused={held:.0f}s swapped={swapped >> 20}MB")
+        if prefetch and swapped > (16 << 20):
+            def work():
+                budget = min(swapped, int(meminfo()["MemAvailable"] * 0.8))
+                for p in pids:
+                    prefetch_pid(p, budget // max(len(pids), 1))
+            threading.Thread(target=work, daemon=True).start()
+
+    def push_out_job(self, job, amount):
+        """Hand the kernel some of a paused program's memory (its processes' own memory, to swap)."""
+        def work():
+            libc.syscall(ctypes.c_long(SYS_IOPRIO_SET), ctypes.c_long(IOPRIO_WHO_PROCESS),
+                         ctypes.c_long(0), ctypes.c_long(IOPRIO_LOWEST_BE))
+            t, left = time.monotonic(), amount
+            before = sum(proc_mem(p, ("RssAnon:",)) or 0 for p in job.pids())
+            for p in sorted(job.pids(), key=lambda p: -(proc_mem(p, ("RssAnon:",)) or 0)):
+                if left <= 0 or not job.frozen:
+                    break
+                left -= pageout_pid(p, left)
+            freed = before - sum(proc_mem(p, ("RssAnon:",)) or 0 for p in job.pids())
+            self.log("pushed-out", job.name, f"asked={amount >> 20}MB freed={freed >> 20}MB in {time.monotonic() - t:.1f}s")
+        job.reclaimer = threading.Thread(target=work, daemon=True)
+        job.reclaimer.start()
+
     def resume(self, app, reason, now, cooldown=None, prefetch=False):
+        if isinstance(app, Job):
+            return self.resume_job(app, reason, now, cooldown, prefetch)
         held = now - app.since
         app.set_frozen(0)
         app.frozen, app.since = False, now
@@ -1041,13 +1466,40 @@ class Guard:
         front = self.apps.get(self.focus_key)
         if front:
             front.last_front = now
+        if self.focus_pid:
+            self.front_pids[self.focus_pid] = now
+            if len(self.front_pids) > 512:
+                self.front_pids = {p: t for p, t in self.front_pids.items() if now - t < self.recent}
         if self.mode != "full":
             return
+        if self.jobs_on:         # the terminals' processes one by one: while memory is tight or one of them grows fast
+            if not calm_now or any(a.growth >= ACTIVE_GROWTH and self.excluded(a) for a in self.apps.values()):
+                st["procs_t"] = now
+            if now - st.get("procs_t", -1e9) < 5:
+                self.sample_procs(now)
+            elif self.procs:
+                self.procs = {}
         paused = [a for a in self.apps.values() if a.frozen]
         # 1. The app the user switches to runs at once (and gets its memory back in the background).
         if front and front.frozen:
             self.resume(front, "in-front", now, cooldown=self.recent, prefetch=True)
             paused.remove(front)
+        # 1b. A program paused in a terminal tab runs at once when its window comes to the front, or when the user
+        # types into its tab (if it is the one reading the keyboard there).
+        for j in self.jobs_ending[:]:
+            if j.thaw():
+                self.jobs_ending.remove(j)
+        for j in list(self.jobs.values()):
+            pids = j.pids()
+            if not pids:
+                self.resume(j, "ended", now, cooldown=0)
+            elif self.focus_pid and self.focus_pid in pids:
+                self.resume(j, "in-front", now, cooldown=self.recent, prefetch=True)
+            elif j.foreground and j.tty:
+                waiting, typed = tty_input(j.tty)
+                if waiting or typed > j.wall:
+                    self.resume(j, "typed-into", now, cooldown=self.recent, prefetch=True)
+        jobs = list(self.jobs.values())
         # 2. A swap device is being emptied (usm-vram-move): background apps wait meanwhile (no time limit).
         if os.path.exists(PAUSE_FILE):
             if not st.get("moving"):
@@ -1057,6 +1509,9 @@ class Guard:
                 for a in self.apps.values():
                     if not a.frozen and self.eligible(a) is None and now - a.last_front >= self.recent:
                         self.pause(a, "swap-move", now)
+            for j in jobs:
+                if now - j.since >= self.pause_max:
+                    self.resume(j, f"time-limit {now - j.since:.0f}s", now)
             return
         if st.get("moving"):
             st["moving"] = False
@@ -1067,13 +1522,14 @@ class Guard:
             paused = [a for a in paused if a.frozen]
         # 3. Safety brake: the desktop lags while apps are paused, but memory is not the reason.
         lag = read_desktop(self.uid).get("lag_max_ms", "") if self.uid is not None else ""
-        if paused and lag.isdigit() and int(lag) >= LAG_BRAKE_MS and self.psi_now < 0.10 and self.sess_now < DESK_CALM:
-            for a in paused:
+        if ((paused or jobs) and lag.isdigit() and int(lag) >= LAG_BRAKE_MS and self.psi_now < 0.10
+                and self.sess_now < DESK_CALM):
+            for a in paused + jobs:
                 self.resume(a, f"desktop-lag-{lag}ms", now, cooldown=BRAKE_COOLDOWN)
             return
         # 4. Pauses end: at the time limit, or once the pressure has settled.
         st["calm"] = st.get("calm", 0) + 1 if calm_now else 0
-        for a in paused:
+        for a in paused + jobs:
             held = now - a.since
             if held >= self.pause_max:
                 self.resume(a, f"time-limit {held:.0f}s", now)
@@ -1082,21 +1538,29 @@ class Guard:
             elif (not a.pushed and held >= 3 and not calm_now and meminfo()["MemAvailable"] < (512 << 20)
                   and not self.reclaiming()):
                 a.pushed = True       # still tight: hand the kernel some of its memory (bounded, once)
-                self.push_out(a, min(a.stat("memory.current"), 512 << 20))
+                if isinstance(a, Job):
+                    self.push_out_job(a, 512 << 20)
+                else:
+                    self.push_out(a, min(a.stat("memory.current"), 512 << 20))
         paused = [a for a in paused if a.frozen]
         # 5. Overload: apps (or the desktop) really wait for memory, for a few seconds.
         high = self.psi_now >= self.trigger or self.sess_now >= DESK_SESS_TRIGGER
         st["high"] = st.get("high", 0) + 1 if high else 0
-        if st["high"] < self.high_ticks or now - st.get("last_action", -1e9) < 3 or len(paused) >= MAX_PAUSED:
+        if (st["high"] < self.high_ticks or now - st.get("last_action", -1e9) < 3
+                or len(paused) + len(self.jobs) >= MAX_PAUSED):
             return
         st["high"] = 0
-        if busy_disk:
-            if self.once_per("disk-busy", 60):
-                self.log("disk-busy", detail=f"the disk takes {sum(self.disk_lat) / max(len(self.disk_lat), 1):.0f}ms per read: "
-                                             "it is the bottleneck - not pausing apps")
-            return
         victim, notes = self.pick_busy(now)
         reason = f"overload apps={self.psi_now:.2f} desktop={self.sess_now:.2f}"
+        if busy_disk:
+            # Pausing an app that swaps in does not fix a busy disk; pausing the one filling memory does (its pages
+            # are what is being written out).
+            if not victim or victim.growth < ACTIVE_GROWTH:
+                if self.once_per("disk-busy", 60):
+                    self.log("disk-busy", detail=f"the disk takes {sum(self.disk_lat) / max(len(self.disk_lat), 1):.0f}ms "
+                                                 "per read: it is the bottleneck - not pausing apps")
+                return
+            reason += " disk-busy (it is the one filling memory)"
         if victim is None:
             if self.once_per("no-candidate", 30):
                 self.log("overload-nothing-to-pause", detail=f"{reason} kept-running={' '.join(notes) or '-'}")
@@ -1122,6 +1586,8 @@ class Guard:
         for app in self.apps.values():
             if app.frozen:
                 app.set_frozen(0)
+        for j in list(self.jobs.values()) + self.jobs_ending:
+            j.thaw()
         try:
             os.unlink(STATE_FILE)
         except OSError:
@@ -1148,6 +1614,8 @@ def main():
     ap.add_argument("--pause-max", type=float, default=PAUSE_MAX, help="desktop: longest pause, s")
     ap.add_argument("--cooldown", type=float, default=COOLDOWN, help="desktop: no new pause of the same app for this long, s")
     ap.add_argument("--recent", type=float, default=RECENT, help="desktop: apps in front this recently are never paused, s")
+    ap.add_argument("--no-terminal-programs", action="store_true",
+                    help="desktop: never pause a program in a terminal tab of an excluded app on its own")
     ap.add_argument("--protect", action="append", default=[], help="CGROUP=SIZE to keep in RAM")
     ap.add_argument("--mode", choices=["full", "protect"], default="full",
                     help="protect = only memory protection + swap capacity (no freezing)")

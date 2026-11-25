@@ -52,6 +52,23 @@ python3 tools/usm_config.py doc | diff -q - docs/configuration.md > /dev/null &&
 echo "machine check (tools/usm_check.py --shell)"
 out=$(python3 tools/usm_check.py --shell) && echo "$out" | grep -q '^CORE_OK=' && ok "runs" || bad "usm_check --shell"
 
+echo "logger (tools/usm-logger.py, 4 s into a temporary folder; as a user it sees less, and must still run)"
+L=$T/logs; mkdir -p "$L"
+LOG_DIR=$L USM_LOGGER_RUNNING=$L/running timeout -s TERM 4 python3 tools/usm-logger.py 2> "$T/logger.err" || true
+day=$(date +%F)
+if [ -s "$L/samples-$day.csv" ] && [ "$(wc -l < "$L/samples-$day.csv")" -ge 3 ]; then ok "samples written"; else bad "samples: $(cat "$T/logger.err")"; fi
+python3 - "$L/samples-$day.csv" "$L/procs-$day.csv" << 'PY' && ok "new columns, procs file" || bad "columns / procs file"
+import csv, sys
+rows = list(csv.DictReader(open(sys.argv[1])))
+need = {"vram_rmbps", "standby_used_mb", "tier_max_batch_ms", "zswap_limit_hits", "kern_swap_wr_err", "kern_near_oom"}
+assert need <= set(rows[0]), need - set(rows[0])
+assert all(r["kern_swap_rd_err"] in ("0", "") for r in rows)
+procs = list(csv.DictReader(open(sys.argv[2])))
+assert procs and {r["kind"] for r in procs} <= {"top", "grow", "usm"}, procs[:3]
+PY
+grep -q "logger stop" "$L/events-$day.log" && [ ! -e "$L/running" ] && ok "clean stop" || bad "stop: $(tail -2 "$L/events-$day.log")"
+[ ! -s "$L/logger-crash.log" ] && ok "no crash" || bad "crash: $(cat "$L/logger-crash.log")"
+
 echo "live view (tools/usm_dash.py)"
 out=$(COLUMNS=100 LINES=60 timeout 30 python3 tools/usm-tool.py dash 1 < /dev/null 2>&1) &&
   grep -q '^SWAP ' <<< "$out" && grep -q 'now$' <<< "$out" && ok "one picture (piped)" || bad "usm dash: ${out:0:400}"

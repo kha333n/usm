@@ -2,6 +2,45 @@
 
 ## [Unreleased]
 
+- **Fixed: the desktop could freeze for seconds when the VRAM tier was full** (compressed mode). Seen on the test
+  laptop after 20 days: once the VRAM held no more room, every write that found none waited up to 0.2 s for the
+  compactor - and held up every other request in its batch while it waited, swap-ins included. Apps waited for
+  memory up to 60% of the time, and GNOME Shell froze for up to 23 s. Now a write that finds no room waits at most
+  10 ms, and once such a wait found nothing, no write waits again until room comes back. Measured in a test with a
+  full VRAM: the slowest read 10 ms instead of 1.4 s. Data was never at risk: a write refused keeps its page in RAM.
+- **The VRAM tier keeps more of its VRAM usable.** The compactor only took segments that were at least a third dead.
+  Pages rewritten or freed at random leave a little dead space in every segment, so a VRAM could be "full" with 12%
+  of it dead (686 MiB on the test laptop). Once the VRAM is nearly full, it now also takes segments with any dead
+  space worth copying (1/16), so rewrites of pages already in VRAM find room again.
+- **New: the guard can pause one program in a terminal** (`GUARD_TERMINAL_PROGRAMS`, on by default). Terminals and
+  editors are never paused as a whole, so a program running in one could take all the memory while the guard
+  paused other apps (seen on the test laptop: a program in the terminal grew to 19 GiB; the guard paused Chrome,
+  which only pushed Chrome out to swap). Now it follows each terminal tab down to the program taking the memory, and
+  pauses just that one (with what it started) in a frozen child cgroup: the terminal, its shells and its other tabs
+  keep running, no shell sees a stopped job. Never the program reading the keyboard of a tab typed into since it
+  started (but a build or test it started can pause), never one with a window in front. Typing into its tab lets it
+  run at once.
+- **The guard pauses the app taking the memory, not its victims.** It picked the app with the most page faults, but
+  an app whose memory is being pushed out faults the most - it is the victim. Now it picks the one whose memory (in
+  RAM and swap) grew most over the last 10 s, and only if none grows, the one swapping in most. On a busy disk it
+  still pauses the one filling memory.
+- **More logging, to find what made the PC slow:**
+  - kernel messages that matter, counted every second: swap read and write errors, Linux at out-of-memory, failed
+    allocations; and events for errors, sleep and wake (suspend or hibernation, and the hibernation image);
+  - the VRAM tier: how long its slowest batch of requests took, how much it holds now, the standby swap in use, its
+    reads and writes in MiB/s; events when it refuses writes (once a minute) or requests wait a second or more;
+  - zswap: how often its pool was full and pages it turned away; an event when its settings change;
+  - a new `procs-DAY.csv`: the biggest processes, the ones that grew fast and USM's own (with their CPU use) every
+    10 s, so a stall says which program inside an app (a terminal runs many) took the memory;
+  - events when the desktop froze for 2 s or more, and what the tier did before a sleep (how much it moved where,
+    and how long it took);
+  - `usm report` shows the new data; stall episodes name the processes that grew most.
+- `usm status` showed the pages written since the tier started as "pages stored"; it shows what the tier holds now.
+- The logger restarted after some wake-ups (it kept a GPU handle open across the sleep). It closes it when the tier
+  goes off now, and starts afresh if one is still open after a sleep. If it ever crashes or hangs, the Python
+  traceback lands in `LOG_DIR/logger-crash.log`, and the next start logs that the last one died.
+- `usm dash` and the app started their charts from the wrong file on a day the logger was updated (the logger then
+  writes a new file for the rest of the day).
 - **New: the USM app** (`usm app`, or "USM" in the app grid). The live view in a window: RAM, every memory tier
   (RAM, zswap, the VRAM tier, disk swap) with its latency and traffic, charts of the last 1, 5 or 15 minutes or an
   hour (swap latency, swap traffic per tier, RAM, waiting for memory) with values on hover, the apps using the most
